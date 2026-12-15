@@ -6,8 +6,9 @@
 //
 // A service that calls GitHub as the App itself does so through
 // Transport, which attaches the App JWT to requests for the App's API host
-// only; no function returns the JWT. Trace reports each JWT request and
-// signature, for the service's own spans.
+// only; no function returns the JWT. InstallationTransport does the same
+// with an installation token, for a go-github client that never holds one.
+// Trace reports each JWT request and signature, for the service's own spans.
 //
 // The package imports the standard library only.
 package ghkit
