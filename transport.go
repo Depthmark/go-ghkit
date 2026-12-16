@@ -39,20 +39,17 @@ func (a *App) Transport(base http.RoundTripper) http.RoundTripper {
 	if base == nil {
 		base = http.DefaultTransport
 	}
-	// New checked the base URL, so it parses.
-	u, _ := url.Parse(a.baseURL)
-	return &appTransport{app: a, base: base, scheme: u.Scheme, host: u.Host}
+	return &appTransport{app: a, base: base, pin: a.pin("App JWT")}
 }
 
 type appTransport struct {
-	app    *App
-	base   http.RoundTripper
-	scheme string // of the App's base URL
-	host   string // of the App's base URL, with its port when it names one
+	app  *App
+	base http.RoundTripper
+	pin  hostPin
 }
 
 func (t *appTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if err := t.check(req); err != nil {
+	if err := t.pin.check(req); err != nil {
 		closeBody(req)
 		return nil, err
 	}
@@ -66,16 +63,102 @@ func (t *appTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return t.base.RoundTrip(out)
 }
 
-// check refuses a request the App JWT must not reach. The host is compared
-// as written, port included, so https://api.github.com:443 is refused for
-// https://api.github.com: the check fails closed rather than normalise.
-func (t *appTransport) check(req *http.Request) error {
+// InstallationTransport returns an http.RoundTripper that sends each
+// request through base with an installation token of installationID,
+// narrowed to req, as its bearer credential, so a service hands go-github a
+// client that never holds the token. Build one per installation and
+// request, share it, and wrap it in a client with a Timeout. A nil base is
+// http.DefaultTransport.
+//
+// Each request carries the token InstallationToken returns for the same
+// installation and request: cached, and replaced 10 minutes before it
+// expires, so a client that lives for days never sends an expired token. A
+// 401 from GitHub drops that token from the cache, so the next request gets
+// a new one; the 401 itself reaches the caller, and nothing is retried.
+//
+// It attaches the token only to a request for the scheme and host of the
+// App's base URL, as Transport does the App JWT. A request for any other, a
+// redirect there included, and a request that already carries an
+// Authorization header fail with ErrInvalidRequest before a token is asked
+// for; on github.com, that refuses uploads.github.com too. A token the App
+// cannot get fails the request with InstallationToken's error, such as an
+// *APIError, ErrSign or ErrWiderGrant, before base is called. The caller's
+// request is never changed.
+//
+// It refuses an installation ID or a request that InstallationToken would
+// refuse, with ErrInvalidRequest, before any request is sent.
+func (a *App) InstallationTransport(base http.RoundTripper, installationID int64, req TokenRequest) (http.RoundTripper, error) {
+	s, err := newScope(installationID, req)
+	if err != nil {
+		return nil, err
+	}
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	return &installationTransport{
+		app:            a,
+		base:           base,
+		pin:            a.pin("installation token"),
+		installationID: installationID,
+		scope:          s,
+	}, nil
+}
+
+type installationTransport struct {
+	app            *App
+	base           http.RoundTripper
+	pin            hostPin
+	installationID int64
+	scope          scope // newScope copied the request, so the caller's changes do not reach it
+}
+
+func (t *installationTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if err := t.pin.check(req); err != nil {
+		closeBody(req)
+		return nil, err
+	}
+	tok, err := t.app.token(req.Context(), t.installationID, t.scope)
+	if err != nil {
+		closeBody(req)
+		return nil, err
+	}
+	out := req.Clone(req.Context())
+	out.Header.Set("Authorization", "Bearer "+tok.Value)
+	resp, err := t.base.RoundTrip(out)
+	if err == nil && resp.StatusCode == http.StatusUnauthorized {
+		// GitHub no longer accepts the token, revoked or uninstalled before
+		// it expired: drop it, or every request would carry it until its
+		// refresh, up to 50 minutes away.
+		t.app.forget(tok)
+	}
+	return resp, err
+}
+
+// hostPin is the scheme and host of the App's base URL, the only place a
+// credential the App attaches may go.
+type hostPin struct {
+	credential string // what the pin guards, for the error
+	scheme     string
+	host       string // with its port when the base URL names one
+}
+
+func (a *App) pin(credential string) hostPin {
+	// New checked the base URL, so it parses.
+	u, _ := url.Parse(a.baseURL)
+	return hostPin{credential: credential, scheme: u.Scheme, host: u.Host}
+}
+
+// check refuses a request the credential must not reach. The host is
+// compared as written, port included, so https://api.github.com:443 is
+// refused for https://api.github.com: the check fails closed rather than
+// normalise.
+func (p hostPin) check(req *http.Request) error {
 	if req.URL == nil {
 		return fmt.Errorf("%w: the request has no URL", ErrInvalidRequest)
 	}
-	if req.URL.Scheme != t.scheme || !strings.EqualFold(req.URL.Host, t.host) {
-		return fmt.Errorf("%w: the App JWT goes to %s://%s only, not to %s",
-			ErrInvalidRequest, t.scheme, t.host, quote(req.URL.Scheme+"://"+req.URL.Host))
+	if req.URL.Scheme != p.scheme || !strings.EqualFold(req.URL.Host, p.host) {
+		return fmt.Errorf("%w: the %s goes to %s://%s only, not to %s",
+			ErrInvalidRequest, p.credential, p.scheme, p.host, quote(req.URL.Scheme+"://"+req.URL.Host))
 	}
 	// Header keys are canonical unless a caller wrote the map directly, and
 	// Go sends a key as written, so compare each one.

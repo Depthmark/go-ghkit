@@ -19,7 +19,7 @@ import (
 
 // fakeGitHub returns a fresh App key, made here so no private key is kept
 // in the repository, and the URL of a stand-in for api.github.com that
-// answers the two calls the example makes. The server lives as long as the
+// answers the calls the examples make. The server lives as long as the
 // test binary.
 func fakeGitHub() (pemBytes []byte, apiURL string) {
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
@@ -44,6 +44,13 @@ func fakeGitHub() (pemBytes []byte, apiURL string) {
 			"repository_selection": "selected",
 			"repositories":         []map[string]string{{"name": "go-ghkit"}},
 		})
+	})
+	mux.HandleFunc("GET /repos/depthmark/go-ghkit", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer ghs_example" {
+			answer(w, http.StatusUnauthorized, map[string]string{"message": "Bad credentials"})
+			return
+		}
+		answer(w, http.StatusOK, map[string]any{"full_name": "depthmark/go-ghkit"})
 	})
 	mux.HandleFunc("GET /app", func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ey") {
@@ -85,6 +92,43 @@ func Example() {
 	// Send tok.Value as "Authorization: Bearer <value>" until tok.ExpiresAt.
 	fmt.Println(tok.Permissions, tok.Repositories)
 	// Output: map[contents:read metadata:read] [go-ghkit]
+}
+
+func ExampleApp_InstallationTransport() {
+	pemBytes, apiURL := fakeGitHub() // the App's private key, and the GitHub API
+	ctx := context.Background()
+
+	signer, err := ghkit.NewPEMSigner(pemBytes)
+	if err != nil {
+		log.Fatal(err)
+	}
+	app, err := ghkit.New(ghkit.AppID(12345), signer, ghkit.WithBaseURL(apiURL))
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	// One transport per installation and request, shared by every call:
+	// each request carries the cached token, replaced before it expires.
+	// Hand the client to go-github: github.NewClient(client).
+	transport, err := app.InstallationTransport(nil, 42, ghkit.TokenRequest{
+		Permissions:  map[string]string{"contents": "read"},
+		Repositories: []string{"go-ghkit"},
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	client := &http.Client{Transport: transport, Timeout: 15 * time.Second}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL+"/repos/depthmark/go-ghkit", nil)
+	if err != nil {
+		log.Fatal(err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	fmt.Println(resp.Status)
+	// Output: 200 OK
 }
 
 func ExampleApp_Transport() {

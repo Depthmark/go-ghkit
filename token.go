@@ -123,6 +123,11 @@ func (a *App) InstallationToken(ctx context.Context, installationID int64, req T
 	if err != nil {
 		return Token{}, err
 	}
+	return a.token(ctx, installationID, s)
+}
+
+// token is InstallationToken for a request newScope accepted.
+func (a *App) token(ctx context.Context, installationID int64, s scope) (Token, error) {
 	if tok, ok := a.cachedToken(s.key); ok {
 		return tok, nil
 	}
@@ -145,12 +150,18 @@ func (a *App) Revoke(ctx context.Context, tok Token) error {
 	if tok.Value == "" {
 		return fmt.Errorf("%w: the token to revoke is empty", ErrInvalidRequest)
 	}
+	a.forget(tok)
+	return a.revoke(ctx, tok.Value)
+}
+
+// forget drops tok from the cache, unless the cache already holds another
+// token for its installation and request.
+func (a *App) forget(tok Token) {
 	a.tokenMu.Lock()
+	defer a.tokenMu.Unlock()
 	if c, ok := a.tokens[tok.key]; ok && c.token.Value == tok.Value {
 		delete(a.tokens, tok.key)
 	}
-	a.tokenMu.Unlock()
-	return a.revoke(ctx, tok.Value)
 }
 
 func (a *App) revoke(ctx context.Context, value string) error {
