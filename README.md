@@ -162,6 +162,10 @@ This is `ExampleWithTrace`. A request that started the signature reports `miss`,
 
 Use [`go-ghkit/webhook`](webhook/README.md) instead of go-github's `ValidatePayload`. It accepts `X-Hub-Signature-256` only, against the current and the next secret, over a body capped at a size you name, and it refuses to start without a secret. Its `Handler` serves the endpoint and leaves every response body to your functions.
 
+## Fit a check run's output
+
+Use [`go-ghkit/checkrun`](checkrun/README.md) before go-github's `Checks.CreateCheckRun` and `UpdateCheckRun`, which check no size. It cuts a summary, a text or an annotation field to GitHub's limit on a character boundary, ends it with a note you name, and splits annotations into the batches of 50 GitHub takes per request.
+
 ## Check
 
 Run `make ci`. It runs golangci-lint, `go test -race ./...`, `govulncheck ./...`, the tidy check of `go.mod` and the build, and prints no error.
