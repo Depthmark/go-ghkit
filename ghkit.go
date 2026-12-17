@@ -8,7 +8,8 @@
 // Transport, which attaches the App JWT to requests for the App's API host
 // only; no function returns the JWT. InstallationTransport does the same
 // with an installation token, for a go-github client that never holds one.
-// Trace reports each JWT request and signature, for the service's own spans.
+// Trace reports each JWT request and signature, and each installation
+// token request and revocation, for the service's own spans.
 //
 // The package imports the standard library only.
 package ghkit
@@ -77,7 +78,7 @@ type App struct {
 
 	tokenMu     sync.Mutex
 	tokens      map[string]cachedToken // guarded by tokenMu
-	tokenFlight flight[Token]
+	tokenFlight flight[flightToken]
 }
 
 // Option changes a setting of New.

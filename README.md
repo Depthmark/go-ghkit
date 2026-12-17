@@ -118,7 +118,7 @@ fmt.Println(resp.Status)
 
 This is `ExampleApp_Transport`. No function returns the App JWT: `Transport` attaches it to requests for the base URL's scheme and host, and refuses any other request, a redirect elsewhere included, before it is sent. Place it outside an instrumenting transport, such as OpenTelemetry's.
 
-## Trace the App JWT
+## Trace the App JWT and tokens
 
 ```go
 pemBytes, apiURL := fakeGitHub() // the App's private key, and the GitHub API
@@ -129,13 +129,16 @@ if err != nil {
 	log.Fatal(err)
 }
 // Open a span in each start hook and end it in the done hook; this one
-// prints instead. No hook argument carries the JWT.
+// prints instead. No hook argument carries the JWT or a token.
 trace := &ghkit.Trace{
 	JWTDone: func(_ context.Context, result ghkit.CacheResult, err error) {
 		fmt.Println("App JWT:", result, err)
 	},
 	SignDone: func(_ context.Context, err error) {
 		fmt.Println("signed:", err)
+	},
+	TokenDone: func(_ context.Context, scope ghkit.TokenScope, result ghkit.CacheResult, err error) {
+		fmt.Println("token:", scope.InstallationID, scope.Permissions, result, err)
 	},
 }
 app, err := ghkit.New(ghkit.AppID(12345), signer, ghkit.WithBaseURL(apiURL), ghkit.WithTrace(trace))
@@ -144,9 +147,13 @@ if err != nil {
 }
 _ = app.Prime(ctx)
 _ = app.Prime(ctx)
+_, _ = app.InstallationToken(ctx, 42, ghkit.TokenRequest{
+	Permissions:  map[string]string{"contents": "read"},
+	Repositories: []string{"go-ghkit"},
+})
 ```
 
-This is `ExampleWithTrace`. A request that started the signature reports `miss`, one that waited on it `shared`, and one served from the cache `hit`; the signature runs on the context `JWTStart` returned to the request that started it, so its span nests under that request's.
+This is `ExampleWithTrace`. A request that started the signature reports `miss`, one that waited on it `shared`, and one served from the cache `hit`; the signature runs on the context `JWTStart` returned to the request that started it, so its span nests under that request's. `TokenStart` and `TokenDone` report each installation token the same way, with the installation, the permissions and the repositories asked, and the token's exchange runs on the context `TokenStart` returned; `RevokeStart` and `RevokeDone` report each revocation.
 
 ## What it guarantees
 

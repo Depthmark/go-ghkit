@@ -127,20 +127,48 @@ func (a *App) InstallationToken(ctx context.Context, installationID int64, req T
 }
 
 // token is InstallationToken for a request newScope accepted.
-func (a *App) token(ctx context.Context, installationID int64, s scope) (Token, error) {
+func (a *App) token(ctx context.Context, installationID int64, s scope) (tok Token, err error) {
+	var info TokenScope
+	if a.trace.TokenStart != nil || a.trace.TokenDone != nil {
+		info = s.info(installationID)
+	}
+	if a.trace.TokenStart != nil {
+		ctx = a.trace.TokenStart(ctx, info)
+	}
+	result := CacheHit
+	if a.trace.TokenDone != nil {
+		defer func() { a.trace.TokenDone(ctx, info, result, err) }()
+	}
+
 	if tok, ok := a.cachedToken(s.key); ok {
 		return tok, nil
 	}
-	tok, err := a.tokenFlight.do(ctx, s.key, s.op, exchangeTimeout, func(ctx context.Context) (Token, error) {
+	got, started, err := a.tokenFlight.run(ctx, s.key, s.op, exchangeTimeout, func(ctx context.Context) (flightToken, error) {
 		if tok, ok := a.cachedToken(s.key); ok {
-			return tok, nil
+			return flightToken{token: tok}, nil
 		}
-		return a.createToken(ctx, installationID, s)
+		tok, err := a.createToken(ctx, installationID, s)
+		return flightToken{token: tok, created: true}, err
 	})
+	switch {
+	case err == nil && !got.created:
+		// The call found the token another call had just cached.
+	case started:
+		result = CacheMiss
+	default:
+		result = CacheShared
+	}
 	if err != nil {
 		return Token{}, err
 	}
-	return tok.clone(), nil
+	return got.token.clone(), nil
+}
+
+// flightToken is a token exchange's result, and whether the exchange
+// created the token rather than find it cached.
+type flightToken struct {
+	token   Token
+	created bool
 }
 
 // Revoke ends tok at GitHub before it expires. It drops tok from the cache
@@ -164,13 +192,24 @@ func (a *App) forget(tok Token) {
 	}
 }
 
-func (a *App) revoke(ctx context.Context, value string) error {
-	err := a.call(ctx, "revoking an installation token", http.MethodDelete, "/installation/token", value, nil, http.StatusNoContent, nil)
+func (a *App) revoke(ctx context.Context, value string) (err error) {
+	if a.trace.RevokeStart != nil {
+		ctx = a.trace.RevokeStart(ctx)
+	}
+	if a.trace.RevokeDone != nil {
+		defer func() { a.trace.RevokeDone(ctx, err) }()
+	}
+	err = a.call(ctx, "revoking an installation token", http.MethodDelete, "/installation/token", value, nil, http.StatusNoContent, nil)
 	var apiErr *APIError
 	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusUnauthorized {
 		return nil
 	}
 	return err
+}
+
+// info is what s asks for, for a Trace hook: copies, and no token.
+func (s scope) info(installationID int64) TokenScope {
+	return TokenScope{InstallationID: installationID, Permissions: maps.Clone(s.permissions), Repositories: slices.Clone(s.repositories)}
 }
 
 // scope is a TokenRequest that passed validation.

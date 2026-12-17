@@ -4,9 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"maps"
 	"net/http"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -21,6 +26,11 @@ type traceRecorder struct {
 	signStarts int           // guarded by mu
 	signErrs   []error       // guarded by mu
 	printed    []string      // guarded by mu
+
+	tokens       []string // guarded by mu: each TokenDone, as "scope result"
+	tokenErrs    []error  // guarded by mu
+	revokeStarts int      // guarded by mu
+	revokeErrs   []error  // guarded by mu
 }
 
 func (r *traceRecorder) trace() *Trace {
@@ -46,6 +56,30 @@ func (r *traceRecorder) trace() *Trace {
 		SignDone: func(ctx context.Context, err error) {
 			r.mu.Lock()
 			r.signErrs = append(r.signErrs, err)
+			r.mu.Unlock()
+			r.print(ctx, err)
+		},
+		TokenStart: func(ctx context.Context, scope TokenScope) context.Context {
+			r.print(ctx, scope)
+			return ctx
+		},
+		TokenDone: func(ctx context.Context, scope TokenScope, result CacheResult, err error) {
+			r.mu.Lock()
+			r.tokens = append(r.tokens, fmt.Sprintf("%d %v %v %s", scope.InstallationID, scope.Permissions, scope.Repositories, result))
+			r.tokenErrs = append(r.tokenErrs, err)
+			r.mu.Unlock()
+			r.print(ctx, scope, result, err)
+		},
+		RevokeStart: func(ctx context.Context) context.Context {
+			r.mu.Lock()
+			r.revokeStarts++
+			r.mu.Unlock()
+			r.print(ctx)
+			return ctx
+		},
+		RevokeDone: func(ctx context.Context, err error) {
+			r.mu.Lock()
+			r.revokeErrs = append(r.revokeErrs, err)
 			r.mu.Unlock()
 			r.print(ctx, err)
 		},
@@ -216,11 +250,30 @@ func TestTrace_HookArgumentsHoldNoSecret(t *testing.T) {
 	}
 	failing, _ := newTestApp(t, fake.URL, &countingSigner{inner: testSigner(t), err: errors.New("vault unreachable")}, WithTrace(rec.trace()))
 	_ = failing.Prime(context.Background())
+	_, _ = failing.InstallationToken(context.Background(), 42, readContents())
+
+	wide := newFakeGitHub(t)
+	wide.grant = func(tokenBody) grantJSON {
+		return grantJSON{Permissions: map[string]string{"contents": "write"}, RepositorySelection: "all"}
+	}
+	wideApp, _ := newTestApp(t, wide.URL, testSigner(t), WithTrace(rec.trace()))
+	_, _ = wideApp.InstallationToken(context.Background(), 42, readContents())
+
+	rt, err := app.InstallationTransport(&recordingBase{status: http.StatusUnauthorized}, 42, checksWrite())
+	if err != nil {
+		t.Fatalf("InstallationTransport: %v", err)
+	}
+	_, _ = send(rt, http.MethodGet, fake.URL+"/repos/depthmark/go-ghkit", nil, nil)
+	tok, err := app.InstallationToken(context.Background(), 42, readContents())
+	if err != nil {
+		t.Fatalf("InstallationToken: %v", err)
+	}
+	_ = app.Revoke(context.Background(), tok)
 
 	rec.mu.Lock()
 	defer rec.mu.Unlock()
-	if len(rec.printed) == 0 {
-		t.Fatal("the hooks recorded nothing")
+	if len(rec.printed) == 0 || len(rec.tokens) == 0 || rec.revokeStarts == 0 {
+		t.Fatalf("the hooks recorded %d arguments, %d tokens and %d revocations; want some of each", len(rec.printed), len(rec.tokens), rec.revokeStarts)
 	}
 	for _, text := range rec.printed {
 		for _, probe := range []string{"eyJ", "ghs_", "PRIVATE KEY", "-----BEGIN"} {
@@ -253,5 +306,207 @@ func TestWithTrace_NilTraceAndFieldsAreSkipped(t *testing.T) {
 				t.Fatalf("Prime: %v", err)
 			}
 		})
+	}
+}
+
+// tokenEndpoint stands in for GitHub's token and revocation endpoints in
+// memory, for tests under synctest, where an httptest server would never
+// let the bubble settle. When release is set, each request waits for it.
+type tokenEndpoint struct {
+	release chan struct{}
+
+	tokenRequests atomic.Int32
+	mu            sync.Mutex
+	spans         []any // guarded by mu: the spanKey value of each request's context
+}
+
+func (e *tokenEndpoint) RoundTrip(r *http.Request) (*http.Response, error) {
+	e.mu.Lock()
+	e.spans = append(e.spans, r.Context().Value(spanKey{}))
+	e.mu.Unlock()
+	if e.release != nil {
+		<-e.release
+	}
+	if r.Method == http.MethodDelete {
+		return &http.Response{StatusCode: http.StatusNoContent, Body: http.NoBody, Request: r}, nil
+	}
+	n := e.tokenRequests.Add(1)
+	body := fmt.Sprintf(`{"token":"ghs_fake%d","expires_at":%q,"permissions":{"checks":"write","metadata":"read"},"repository_selection":"selected","repositories":[{"name":"go-ghkit"}]}`,
+		n, testNow.Add(time.Hour).Format(time.RFC3339))
+	return &http.Response{StatusCode: http.StatusCreated, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+}
+
+func TestTrace_ConcurrentTokenRequestsShareOneExchange(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rec := &traceRecorder{}
+		trace := rec.trace()
+		trace.TokenStart = func(ctx context.Context, _ TokenScope) context.Context {
+			return context.WithValue(ctx, spanKey{}, "token span")
+		}
+		endpoint := &tokenEndpoint{release: make(chan struct{})}
+		app, _ := newTestApp(t, DefaultBaseURL, testSigner(t), WithTrace(trace), WithHTTPClient(&http.Client{Transport: endpoint}))
+
+		const callers = 50
+		errs := make([]error, callers)
+		var wg sync.WaitGroup
+		for i := range callers {
+			wg.Go(func() { _, errs[i] = app.InstallationToken(context.Background(), 42, checksWrite()) })
+		}
+		// Every caller now waits on the one exchange in flight.
+		synctest.Wait()
+		close(endpoint.release)
+		wg.Wait()
+		for i, err := range errs {
+			if err != nil {
+				t.Fatalf("caller %d: %v", i, err)
+			}
+		}
+
+		if _, err := app.InstallationToken(context.Background(), 42, checksWrite()); err != nil {
+			t.Fatalf("a later call: %v", err)
+		}
+		counts := map[string]int{}
+		for _, got := range rec.tokens {
+			counts[got]++
+		}
+		const scope = "42 map[checks:write] [go-ghkit]"
+		want := map[string]int{scope + " miss": 1, scope + " shared": callers - 1, scope + " hit": 1}
+		if !maps.Equal(counts, want) || endpoint.tokenRequests.Load() != 1 {
+			t.Fatalf("TokenDone %v and %d token requests; want %v and 1", counts, endpoint.tokenRequests.Load(), want)
+		}
+		if len(endpoint.spans) != 1 || endpoint.spans[0] != "token span" {
+			t.Fatalf("GitHub's token request ran on spans %v, want the one TokenStart set", endpoint.spans)
+		}
+	})
+}
+
+func TestTrace_TokenDoneCarriesTheScopeAndTheError(t *testing.T) {
+	signerErr := errors.New("vault unreachable")
+	tests := []struct {
+		name        string
+		setup       func(*fakeGitHub)
+		signer      Signer
+		wantErr     func(error) bool
+		wantRevokes int
+	}{
+		{name: "granted", wantErr: func(err error) bool { return err == nil }},
+		{
+			name:    "GitHub refuses",
+			setup:   func(gh *fakeGitHub) { gh.tokenStatus = http.StatusUnprocessableEntity },
+			wantErr: func(err error) bool { var apiErr *APIError; return errors.As(err, &apiErr) && apiErr.StatusCode == 422 },
+		},
+		{
+			name:    "the key cannot sign",
+			signer:  &countingSigner{err: signerErr},
+			wantErr: func(err error) bool { return errors.Is(err, ErrSign) && errors.Is(err, signerErr) },
+		},
+		{
+			name: "a wider grant, revoked",
+			setup: func(gh *fakeGitHub) {
+				gh.grant = func(tokenBody) grantJSON {
+					return grantJSON{Permissions: map[string]string{"checks": "admin"}, RepositorySelection: "selected", Repositories: []repoJSON{{Name: "go-ghkit"}}}
+				}
+			},
+			wantErr:     func(err error) bool { return errors.Is(err, ErrWiderGrant) },
+			wantRevokes: 1,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gh := newFakeGitHub(t)
+			if tt.setup != nil {
+				tt.setup(gh)
+			}
+			signer := tt.signer
+			if signer == nil {
+				signer = testSigner(t)
+			}
+			rec := &traceRecorder{}
+			app, _ := newTestApp(t, gh.URL, signer, WithTrace(rec.trace()))
+			_, err := app.InstallationToken(context.Background(), 42, checksWrite())
+
+			rec.mu.Lock()
+			defer rec.mu.Unlock()
+			if want := []string{"42 map[checks:write] [go-ghkit] miss"}; !slices.Equal(rec.tokens, want) {
+				t.Fatalf("TokenDone got %v, want %v", rec.tokens, want)
+			}
+			if !tt.wantErr(err) || rec.tokenErrs[0] != err {
+				t.Fatalf("TokenDone got error %v, the caller %v", rec.tokenErrs[0], err)
+			}
+			if rec.revokeStarts != tt.wantRevokes || len(rec.revokeErrs) != tt.wantRevokes {
+				t.Fatalf("revocation events %d and %d, want %d of each", rec.revokeStarts, len(rec.revokeErrs), tt.wantRevokes)
+			}
+			if tt.wantRevokes > 0 && (rec.revokeErrs[0] != nil || gh.revocations.Load() != 1) {
+				t.Fatalf("RevokeDone got %v after %d revocations, want nil after 1", rec.revokeErrs[0], gh.revocations.Load())
+			}
+		})
+	}
+
+	t.Run("a TokenRequest refused before GitHub reports nothing", func(t *testing.T) {
+		rec := &traceRecorder{}
+		app, _ := newTestApp(t, DefaultBaseURL, testSigner(t), WithTrace(rec.trace()))
+		if _, err := app.InstallationToken(context.Background(), 42, TokenRequest{}); !errors.Is(err, ErrInvalidRequest) {
+			t.Fatalf("error = %v, want ErrInvalidRequest", err)
+		}
+		if len(rec.printed) != 0 {
+			t.Fatalf("hooks got %v, want nothing", rec.printed)
+		}
+	})
+}
+
+func TestTrace_RevokeReportsGitHubsAnswer(t *testing.T) {
+	for _, tt := range []struct {
+		status  int
+		wantErr bool
+	}{{status: 0}, {status: http.StatusUnauthorized}, {status: http.StatusInternalServerError, wantErr: true}} {
+		t.Run(strconv.Itoa(tt.status), func(t *testing.T) {
+			gh := newFakeGitHub(t)
+			gh.revokeStatus = tt.status
+			rec := &traceRecorder{}
+			app, _ := newTestApp(t, gh.URL, testSigner(t), WithTrace(rec.trace()))
+			tok, err := app.InstallationToken(context.Background(), 42, readContents())
+			if err != nil {
+				t.Fatalf("InstallationToken: %v", err)
+			}
+			err = app.Revoke(context.Background(), tok)
+			rec.mu.Lock()
+			defer rec.mu.Unlock()
+			if rec.revokeStarts != 1 || len(rec.revokeErrs) != 1 || rec.revokeErrs[0] != err || (err != nil) != tt.wantErr {
+				t.Fatalf("revocation events %d, %v; Revoke returned %v; want one pair with Revoke's error", rec.revokeStarts, rec.revokeErrs, err)
+			}
+		})
+	}
+}
+
+func TestTrace_TransportReportsTokensOnTheRequestsContext(t *testing.T) {
+	gh := newFakeGitHub(t)
+	var mu sync.Mutex
+	var seen []string
+	trace := &Trace{
+		TokenStart: func(ctx context.Context, _ TokenScope) context.Context {
+			mu.Lock()
+			seen = append(seen, fmt.Sprint("start ", ctx.Value(requestKey{})))
+			mu.Unlock()
+			return ctx
+		},
+		TokenDone: func(ctx context.Context, _ TokenScope, result CacheResult, _ error) {
+			mu.Lock()
+			seen = append(seen, fmt.Sprint("done ", ctx.Value(requestKey{}), " ", result))
+			mu.Unlock()
+		},
+	}
+	app, _ := newTestApp(t, gh.URL, testSigner(t), WithTrace(trace))
+	rt := newInstallationTransport(t, app, &recordingBase{}, checksWrite())
+	for _, name := range []string{"first", "second"} {
+		req, err := http.NewRequestWithContext(context.WithValue(context.Background(), requestKey{}, name), http.MethodGet, gh.URL+"/repos/depthmark/go-ghkit", nil)
+		if err != nil {
+			t.Fatalf("building the request: %v", err)
+		}
+		if _, err := rt.RoundTrip(req); err != nil {
+			t.Fatalf("RoundTrip: %v", err)
+		}
+	}
+	if want := []string{"start first", "done first miss", "start second", "done second hit"}; !slices.Equal(seen, want) {
+		t.Fatalf("events %v, want %v", seen, want)
 	}
 }
