@@ -174,13 +174,16 @@ func ExampleWithTrace() {
 		log.Fatal(err)
 	}
 	// Open a span in each start hook and end it in the done hook; this one
-	// prints instead. No hook argument carries the JWT.
+	// prints instead. No hook argument carries the JWT or a token.
 	trace := &ghkit.Trace{
 		JWTDone: func(_ context.Context, result ghkit.CacheResult, err error) {
 			fmt.Println("App JWT:", result, err)
 		},
 		SignDone: func(_ context.Context, err error) {
 			fmt.Println("signed:", err)
+		},
+		TokenDone: func(_ context.Context, scope ghkit.TokenScope, result ghkit.CacheResult, err error) {
+			fmt.Println("token:", scope.InstallationID, scope.Permissions, result, err)
 		},
 	}
 	app, err := ghkit.New(ghkit.AppID(12345), signer, ghkit.WithBaseURL(apiURL), ghkit.WithTrace(trace))
@@ -189,8 +192,14 @@ func ExampleWithTrace() {
 	}
 	_ = app.Prime(ctx)
 	_ = app.Prime(ctx)
+	_, _ = app.InstallationToken(ctx, 42, ghkit.TokenRequest{
+		Permissions:  map[string]string{"contents": "read"},
+		Repositories: []string{"go-ghkit"},
+	})
 	// Output:
 	// signed: <nil>
 	// App JWT: miss <nil>
 	// App JWT: hit <nil>
+	// App JWT: hit <nil>
+	// token: 42 map[contents:read] miss <nil>
 }
