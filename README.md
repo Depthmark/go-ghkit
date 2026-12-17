@@ -166,6 +166,10 @@ Use [`go-ghkit/webhook`](webhook/README.md) instead of go-github's `ValidatePayl
 
 Use [`go-ghkit/checkrun`](checkrun/README.md) before go-github's `Checks.CreateCheckRun` and `UpdateCheckRun`, which check no size. It cuts a summary, a text or an annotation field to GitHub's limit on a character boundary, ends it with a note you name, and splits annotations into the batches of 50 GitHub takes per request.
 
+## Pace an installation's requests
+
+Use [`go-ghkit/ratelimit`](ratelimit/README.md) under go-github's client, which refuses a call only after it saw a limit and never paces, caps or orders requests. One `Limiter` per installation spends a points budget a minute at GitHub's documented cost, caps the requests in flight, lets them through by priority, and fails them at once while GitHub's answer pauses the installation, so the service requeues the work.
+
 ## Check
 
 Run `make ci`. It runs golangci-lint, `go test -race ./...`, `govulncheck ./...`, the tidy check of `go.mod` and the build, and prints no error.
