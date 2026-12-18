@@ -43,7 +43,7 @@ for _, priority := range []ratelimit.Priority{0, 1, 1} {
 }
 ```
 
-This is `Example` in [`example_test.go`](example_test.go), run by `go test`. Set `Trace` to build spans and metrics from each wait, the queue, the budget left and each pause. A service with several replicas gives each a share of the installation's budget.
+This is `Example` in [`example_test.go`](example_test.go), run by `go test`. Set `Trace` to build spans and metrics from each wait, the queue, the budget left and each pause, and set its `Response` to read what GitHub counted for each answer: its `x-ratelimit-*` values, to alert before GitHub limits the installation, and `x-github-request-id`, the ID GitHub support asks for. A service with several replicas gives each a share of the installation's budget.
 
 ## What it guarantees
 
@@ -53,7 +53,7 @@ This is `Example` in [`example_test.go`](example_test.go), run by `go test`. Set
 | At most `MaxInFlight` requests sent and not answered, let through by priority, then in order of arrival | The context's error when it ends while the request waits |
 | A pause on a `429`, or a `403` carrying `Retry-After`, `x-ratelimit-remaining: 0` or a secondary limit's `documentation_url`: as long as GitHub says, or 60 seconds doubling to 16 minutes, never past an hour | A `*WaitError` with the end of the pause and its reason, for each request that arrives or waits during it |
 | GitHub's answer byte for byte, a `403` for a missing permission pausing nothing, and no request retried | The request's body closed |
-| Hooks whose arguments carry no request, header or credential, and a base transport that gets the request on its own context | `ErrInvalidConfig` from `New` for a budget under 5 or over 10,000 points, or a cap under 1 or over 1,000 |
+| Hooks whose arguments carry no request, header map or credential, an `Answer` whose fields are zero when GitHub's header is missing or malformed, and a base transport that gets the request on its own context | `ErrInvalidConfig` from `New` for a budget under 5 or over 10,000 points, or a cap under 1 or over 1,000 |
 
 ## Check
 
