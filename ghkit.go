@@ -8,8 +8,10 @@
 // Transport, which attaches the App JWT to requests for the App's API host
 // only; no function returns the JWT. InstallationTransport does the same
 // with an installation token, for a go-github client that never holds one.
-// Trace reports each JWT request and signature, and each installation
-// token request and revocation, for the service's own spans.
+// Git runs a git command with such a token in its environment, for the
+// App's git host only. Trace reports each JWT request and signature, each
+// installation token request and revocation, and each git command with
+// the regions and lazy fetches git timed, for the service's own spans.
 //
 // The package imports the standard library only.
 package ghkit
@@ -79,6 +81,10 @@ type App struct {
 	tokenMu     sync.Mutex
 	tokens      map[string]cachedToken // guarded by tokenMu
 	tokenFlight flight[flightToken]
+
+	// gitTraceSeen receives the raw trace2 events of each git command; only
+	// tests set it, to prove no event holds the token.
+	gitTraceSeen func(events []byte)
 }
 
 // Option changes a setting of New.

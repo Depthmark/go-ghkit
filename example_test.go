@@ -7,10 +7,12 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"time"
 
@@ -202,4 +204,43 @@ func ExampleWithTrace() {
 	// App JWT: hit <nil>
 	// App JWT: hit <nil>
 	// token: 42 map[contents:read] miss <nil>
+}
+
+// ExampleApp_Git has no output to check: it needs github.com, so go test
+// compiles it without running it.
+func ExampleApp_Git() {
+	pemBytes, err := os.ReadFile("/run/secrets/github-app.pem") // the App's private key
+	if err != nil {
+		log.Fatal(err)
+	}
+	ctx := context.Background()
+
+	signer, err := ghkit.NewPEMSigner(pemBytes)
+	if err != nil {
+		log.Fatal(err)
+	}
+	app, err := ghkit.New(ghkit.AppID(12345), signer, ghkit.WithTrace(&ghkit.Trace{
+		// One span per command, and one per region git timed: a lazy fetch
+		// is a blobless mirror reading file contents from GitHub.
+		GitRegionDone: func(_ context.Context, cmd ghkit.GitCommand, r ghkit.GitRegion) {
+			if r.LazyFetch {
+				fmt.Println(cmd.Args[0], "fetched", r.Objects, "objects in", r.Duration)
+			}
+		},
+	}))
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	// The token reaches git through its environment only, for the App's git
+	// host: github.com for api.github.com.
+	err = app.Git(ctx, 42, ghkit.TokenRequest{Permissions: map[string]string{"contents": "read"}}, ghkit.GitRequest{
+		Dir:  "/var/lib/mirrors",
+		Args: []string{"clone", "--bare", "--filter=blob:none", "https://github.com/depthmark/go-ghkit.git"},
+	})
+	var gitErr *ghkit.GitError
+	if errors.As(err, &gitErr) {
+		// Class sorts the failure: auth, not_found, network, timeout or git.
+		fmt.Println("git failed:", gitErr.Class)
+	}
 }

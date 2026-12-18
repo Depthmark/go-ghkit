@@ -44,7 +44,9 @@ type TokenScope struct {
 // exchange runs the same way on the context TokenStart returned, so its App
 // JWT, its request to GitHub and the revocation of a token granted too
 // widely nest under the token's span. A request that InstallationToken
-// refuses before anything is sent reports nothing.
+// refuses before anything is sent reports nothing. A git command's token
+// request runs on the context GitStart returned, and its regions report
+// there once git exited, each with its own start and duration.
 type Trace struct {
 	// JWTStart runs when a request needs the App JWT: a call through
 	// Transport, a lookup, a token exchange, or Prime.
@@ -71,6 +73,17 @@ type Trace struct {
 	// RevokeDone runs after GitHub answered, with the context RevokeStart
 	// returned and the error; a token GitHub no longer accepts is no error.
 	RevokeDone func(ctx context.Context, err error)
+	// GitStart runs before Git runs a command, with what it runs. The
+	// command's token request and the command run on the context it
+	// returns.
+	GitStart func(ctx context.Context, cmd GitCommand) context.Context
+	// GitRegionDone reports each region git's trace2 events timed, and each
+	// lazy fetch, with the context GitStart returned, once the command
+	// ended and before GitDone.
+	GitRegionDone func(ctx context.Context, cmd GitCommand, r GitRegion)
+	// GitDone runs when the command ended, with the context GitStart
+	// returned and the error: nil, a *GitError, or the token request's.
+	GitDone func(ctx context.Context, cmd GitCommand, err error)
 }
 
 // WithTrace reports the App's events to t. New copies t, so changing it
