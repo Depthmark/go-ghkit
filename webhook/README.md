@@ -28,11 +28,12 @@ case err != nil:
 	fmt.Println(http.StatusBadRequest)
 default:
 	// Parse it with go-github: github.ParseWebHook(d.Event, d.Payload).
-	fmt.Println(d.Event, d.ID)
+	// Count d.Secret: a rotation is done when only "next" arrives.
+	fmt.Println(d.Event, d.ID, d.Secret)
 }
 ```
 
-This is `Example` in [`example_test.go`](example_test.go), run by `go test`. To rotate the secret, give both, switch the secret in GitHub, then drop the old one.
+This is `Example` in [`example_test.go`](example_test.go), run by `go test`. To rotate the secret, give the old one first and the new one second, switch the secret in GitHub, and count `d.Secret`: once deliveries report `SecretNext` only, make the new secret the only one.
 
 ## Receive deliveries
 
@@ -66,7 +67,7 @@ This is `ExampleHandler`. The `Handler` answers a verified `ping` with 200 itsel
 
 | You get | Or an error, and no payload |
 | --- | --- |
-| The event, the delivery ID and the payload byte for byte, when the current or the next secret signed it | `ErrSignature` for a missing, repeated or malformed `X-Hub-Signature-256`, a `sha1=` or `sha512=` one, `X-Hub-Signature` alone, or another secret |
+| The event, the delivery ID, the payload byte for byte and which secret signed it, when the current or the next secret did, with every secret checked so the time taken tells neither | `ErrSignature` for a missing, repeated or malformed `X-Hub-Signature-256`, a `sha1=` or `sha512=` one, `X-Hub-Signature` alone, or another secret |
 | At most the cap plus one byte read, and nothing read before the headers pass | `ErrTooLarge` for a body over the cap, whatever its signature |
 | Only `application/json` | `ErrContentType`, as for a webhook set to send form-encoded payloads |
 | An event name and a delivery ID safe to log | `ErrMalformed` for either outside its pattern, or a body that cannot be read |

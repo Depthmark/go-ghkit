@@ -5,7 +5,8 @@
 //
 // A Verifier accepts X-Hub-Signature-256 only, against the current secret
 // and, during a rotation, the next one, over a body capped at a size the
-// service names. It cannot be built without a secret.
+// service names, and says which secret signed each delivery. It cannot be
+// built without a secret.
 //
 // The package imports the standard library only.
 package webhook
@@ -73,6 +74,27 @@ var (
 	ErrMalformed = errors.New("malformed webhook delivery")
 )
 
+// Secret names the secret that signed a delivery, never its value.
+type Secret int
+
+const (
+	// SecretCurrent is the first secret given to NewVerifier.
+	SecretCurrent Secret = iota
+	// SecretNext is the second secret, given during a rotation.
+	SecretNext
+)
+
+// String returns "current" or "next".
+func (s Secret) String() string {
+	switch s {
+	case SecretCurrent:
+		return "current"
+	case SecretNext:
+		return "next"
+	}
+	return "Secret(" + strconv.Itoa(int(s)) + ")"
+}
+
 // Delivery is a webhook delivery that one of the secrets signed.
 //
 // GitHub signs the payload, not the headers: a payload replayed under
@@ -84,6 +106,11 @@ type Delivery struct {
 	ID string
 	// Payload is the body byte for byte, as signed.
 	Payload []byte
+	// Secret is the secret that signed the payload: SecretCurrent, or
+	// SecretNext once GitHub signs with the next secret. A rotation is
+	// finished when deliveries report SecretNext only; the next secret then
+	// becomes the current one.
+	Secret Secret
 }
 
 // Verifier checks webhook deliveries against one or two secrets. Build it
@@ -119,11 +146,11 @@ func NewVerifier(maxBodyBytes int64, secrets ...[]byte) (*Verifier, error) {
 	return v, nil
 }
 
-// Verify returns the delivery r carries when its X-Hub-Signature-256 was
-// made with one of the secrets. It checks the headers before it reads the
-// body, and reads at most the cap plus one byte. On a refusal it returns no
-// payload and an error wrapping ErrContentType, ErrSignature, ErrTooLarge
-// or ErrMalformed.
+// Verify returns the delivery r carries, and the secret that signed it,
+// when its X-Hub-Signature-256 was made with one of the secrets. It checks
+// the headers before it reads the body, and reads at most the cap plus one
+// byte. On a refusal it returns no payload and an error wrapping
+// ErrContentType, ErrSignature, ErrTooLarge or ErrMalformed.
 func (v *Verifier) Verify(r *http.Request) (Delivery, error) {
 	if err := checkContentType(r.Header); err != nil {
 		return Delivery{}, err
@@ -144,10 +171,11 @@ func (v *Verifier) Verify(r *http.Request) (Delivery, error) {
 	if err != nil {
 		return Delivery{}, err
 	}
-	if !v.signed(payload, want) {
+	secret, ok := v.signed(payload, want)
+	if !ok {
 		return Delivery{}, fmt.Errorf("%w: no secret made this signature", ErrSignature)
 	}
-	return Delivery{Event: event, ID: id, Payload: payload}, nil
+	return Delivery{Event: event, ID: id, Payload: payload, Secret: secret}, nil
 }
 
 func checkContentType(h http.Header) error {
@@ -220,18 +248,19 @@ func (v *Verifier) readBody(r *http.Request) ([]byte, error) {
 	return payload, nil
 }
 
-// signed reports whether one of the secrets made mac over payload. It
-// checks every secret, so the time taken does not tell which one matched.
-func (v *Verifier) signed(payload, mac []byte) bool {
-	ok := false
-	for _, newMAC := range v.newMACs {
+// signed reports the first secret that made mac over payload, and whether
+// one did. It checks every secret, so the time taken does not tell which
+// one matched.
+func (v *Verifier) signed(payload, mac []byte) (Secret, bool) {
+	matched := -1
+	for i, newMAC := range v.newMACs {
 		h := newMAC()
 		h.Write(payload)
-		if hmac.Equal(h.Sum(nil), mac) {
-			ok = true
+		if hmac.Equal(h.Sum(nil), mac) && matched < 0 {
+			matched = i
 		}
 	}
-	return ok
+	return Secret(matched), matched >= 0
 }
 
 // quote returns s cut to maxQuoted bytes and quoted, for an error that

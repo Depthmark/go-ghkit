@@ -58,7 +58,7 @@ func newHandler(t *testing.T, s *fakeService) *webhook.Handler {
 }
 
 func TestHandler_PassesAVerifiedDelivery(t *testing.T) {
-	for _, secret := range []string{currentSecret, nextSecret} {
+	for secret, want := range map[string]webhook.Secret{currentSecret: webhook.SecretCurrent, nextSecret: webhook.SecretNext} {
 		t.Run(secret, func(t *testing.T) {
 			s := &fakeService{}
 			w := httptest.NewRecorder()
@@ -70,6 +70,9 @@ func TestHandler_PassesAVerifiedDelivery(t *testing.T) {
 			d := s.deliveries[0]
 			if d.Event != testEvent || d.ID != testID || !bytes.Equal(d.Payload, testPayload) {
 				t.Errorf("got %q, %q, %q, want %q, %q, %q", d.Event, d.ID, d.Payload, testEvent, testID, testPayload)
+			}
+			if d.Secret != want {
+				t.Errorf("got secret %v, want %v", d.Secret, want)
 			}
 			if w.Code != http.StatusAccepted || w.Body.String() != `{"queued":true}` || w.Header().Get("X-Queued") != testID {
 				t.Errorf("got %d %q, X-Queued %q, want the service's 202 answer", w.Code, w.Body, w.Header().Get("X-Queued"))

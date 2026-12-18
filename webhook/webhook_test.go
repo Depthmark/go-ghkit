@@ -76,13 +76,14 @@ func (c *countingReader) Read(p []byte) (int, error) {
 func TestVerify_AcceptsTheCurrentAndTheNextSecret(t *testing.T) {
 	atCap := bytes.Repeat([]byte("a"), testCap)
 	tests := []struct {
-		name    string
-		secret  string
-		payload []byte
+		name       string
+		secret     string
+		payload    []byte
+		wantSecret webhook.Secret
 	}{
-		{name: "current secret", secret: currentSecret, payload: testPayload},
-		{name: "next secret", secret: nextSecret, payload: testPayload},
-		{name: "body at the cap", secret: currentSecret, payload: atCap},
+		{name: "current secret", secret: currentSecret, payload: testPayload, wantSecret: webhook.SecretCurrent},
+		{name: "next secret", secret: nextSecret, payload: testPayload, wantSecret: webhook.SecretNext},
+		{name: "body at the cap", secret: currentSecret, payload: atCap, wantSecret: webhook.SecretCurrent},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -96,7 +97,55 @@ func TestVerify_AcceptsTheCurrentAndTheNextSecret(t *testing.T) {
 			if !bytes.Equal(d.Payload, tt.payload) {
 				t.Errorf("got payload %q, want %q", d.Payload, tt.payload)
 			}
+			if d.Secret != tt.wantSecret {
+				t.Errorf("got secret %v, want %v", d.Secret, tt.wantSecret)
+			}
 		})
+	}
+}
+
+func TestVerify_ReportsTheSecretThatSigned(t *testing.T) {
+	tests := []struct {
+		name     string
+		secrets  []string
+		signedBy string
+		want     webhook.Secret
+	}{
+		{name: "one secret", secrets: []string{currentSecret}, signedBy: currentSecret, want: webhook.SecretCurrent},
+		{name: "current of two", secrets: []string{currentSecret, nextSecret}, signedBy: currentSecret, want: webhook.SecretCurrent},
+		{name: "next of two", secrets: []string{currentSecret, nextSecret}, signedBy: nextSecret, want: webhook.SecretNext},
+		{name: "the same secret twice", secrets: []string{currentSecret, currentSecret}, signedBy: currentSecret, want: webhook.SecretCurrent},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var secrets [][]byte
+			for _, s := range tt.secrets {
+				secrets = append(secrets, []byte(s))
+			}
+			v, err := webhook.NewVerifier(testCap, secrets...)
+			if err != nil {
+				t.Fatalf("NewVerifier: %v", err)
+			}
+			d, err := v.Verify(delivery(testPayload, tt.signedBy))
+			if err != nil {
+				t.Fatalf("Verify: %v", err)
+			}
+			if d.Secret != tt.want {
+				t.Errorf("got secret %v, want %v", d.Secret, tt.want)
+			}
+		})
+	}
+}
+
+func TestSecret_String(t *testing.T) {
+	for secret, want := range map[webhook.Secret]string{
+		webhook.SecretCurrent: "current",
+		webhook.SecretNext:    "next",
+		webhook.Secret(7):     "Secret(7)",
+	} {
+		if got := secret.String(); got != want {
+			t.Errorf("Secret(%d).String() = %q, want %q", int(secret), got, want)
+		}
 	}
 }
 
@@ -293,8 +342,22 @@ func TestVerifier_PrintsNoSecret(t *testing.T) {
 	if _, err := v.Verify(r); err != nil {
 		fmt.Fprintf(&printed, "%v\n", err)
 	}
+	// A verified delivery names its secret, never its value or the MAC.
+	for _, secret := range []string{currentSecret, nextSecret} {
+		d, err := v.Verify(delivery(testPayload, secret))
+		if err != nil {
+			t.Fatalf("Verify: %v", err)
+		}
+		for _, format := range []string{"%v", "%+v", "%#v", "%s"} {
+			fmt.Fprintf(&printed, format+"\n", d)
+			fmt.Fprintf(&printed, format+"\n", d.Secret)
+		}
+	}
 
-	for _, secret := range []string{currentSecret, nextSecret, hex.EncodeToString([]byte(currentSecret))} {
+	for _, secret := range []string{
+		currentSecret, nextSecret, hex.EncodeToString([]byte(currentSecret)),
+		mac(sha256.New, currentSecret, testPayload), mac(sha256.New, nextSecret, testPayload),
+	} {
 		if strings.Contains(printed.String(), secret) {
 			t.Errorf("printed output contains %q:\n%s", secret, printed.String())
 		}

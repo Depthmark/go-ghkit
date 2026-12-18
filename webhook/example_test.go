@@ -55,9 +55,10 @@ func Example() {
 		fmt.Println(http.StatusBadRequest)
 	default:
 		// Parse it with go-github: github.ParseWebHook(d.Event, d.Payload).
-		fmt.Println(d.Event, d.ID)
+		// Count d.Secret: a rotation is done when only "next" arrives.
+		fmt.Println(d.Event, d.ID, d.Secret)
 	}
-	// Output: workflow_job 72d3162e-cc78-11e3-81ab-4c9367dc0958
+	// Output: workflow_job 72d3162e-cc78-11e3-81ab-4c9367dc0958 next
 }
 
 func ExampleHandler() {
