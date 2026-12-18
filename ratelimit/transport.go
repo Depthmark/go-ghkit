@@ -88,6 +88,9 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	// the release never goes out after a 429.
 	resp = t.l.observe(resp)
 	t.l.release()
+	if t.l.trace.Response != nil {
+		t.l.trace.Response(ctx, answerOf(resp))
+	}
 	return resp, nil
 }
 

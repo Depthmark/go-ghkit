@@ -9,7 +9,8 @@
 // A request waits for budget in the order of the priority on its context,
 // or fails at once with a *WaitError when GitHub paused the installation,
 // so the service can requeue the work. Nothing is retried, and nothing
-// sleeps through a pause.
+// sleeps through a pause. Its Trace also reports what GitHub's headers say
+// of each answer, so a service sees GitHub's own count before a limit.
 //
 // The package imports the standard library only.
 package ratelimit
@@ -135,6 +136,11 @@ type Trace struct {
 	// Pause reports each pause GitHub's answer starts or extends, with its
 	// end and its reason.
 	Pause func(until time.Time, reason Reason)
+	// Response reports what GitHub's headers say of each answer the base
+	// transport returns, on the request's own context, before the answer
+	// reaches the caller. A request refused before it is sent, or one the
+	// base transport fails, reports none.
+	Response func(ctx context.Context, a Answer)
 }
 
 // Config is a Limiter's budget.
