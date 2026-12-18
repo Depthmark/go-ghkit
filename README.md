@@ -81,6 +81,47 @@ fmt.Println(resp.Status)
 
 This is `ExampleApp_InstallationTransport`. Each request carries the token `InstallationToken` caches for that installation and request, so no service rebuilds its client when the token expires. A `401` drops the token, so the next request gets a new one; nothing is retried. Like the App JWT, the token goes to the base URL's scheme and host only: fetch a URL GitHub hands back on another host, such as a job log, with a client of its own.
 
+## Run git with an installation token
+
+```go
+pemBytes, err := os.ReadFile("/run/secrets/github-app.pem") // the App's private key
+if err != nil {
+	log.Fatal(err)
+}
+ctx := context.Background()
+
+signer, err := ghkit.NewPEMSigner(pemBytes)
+if err != nil {
+	log.Fatal(err)
+}
+app, err := ghkit.New(ghkit.AppID(12345), signer, ghkit.WithTrace(&ghkit.Trace{
+	// One span per command, and one per region git timed: a lazy fetch
+	// is a blobless mirror reading file contents from GitHub.
+	GitRegionDone: func(_ context.Context, cmd ghkit.GitCommand, r ghkit.GitRegion) {
+		if r.LazyFetch {
+			fmt.Println(cmd.Args[0], "fetched", r.Objects, "objects in", r.Duration)
+		}
+	},
+}))
+if err != nil {
+	log.Fatal(err)
+}
+
+// The token reaches git through its environment only, for the App's git
+// host: github.com for api.github.com.
+err = app.Git(ctx, 42, ghkit.TokenRequest{Permissions: map[string]string{"contents": "read"}}, ghkit.GitRequest{
+	Dir:  "/var/lib/mirrors",
+	Args: []string{"clone", "--bare", "--filter=blob:none", "https://github.com/depthmark/go-ghkit.git"},
+})
+var gitErr *ghkit.GitError
+if errors.As(err, &gitErr) {
+	// Class sorts the failure: auth, not_found, network, timeout or git.
+	fmt.Println("git failed:", gitErr.Class)
+}
+```
+
+This is `ExampleApp_Git`, compiled by `go test` but not run, since it needs github.com. On GitHub Enterprise Server, the git host is the one of `https://HOST/api/v3`. git reads no system or global configuration, never prompts, runs no hook, follows no redirect (so a renamed repository needs its new URL), accepts the App's protocol only and starts no background maintenance; when its context ends, git and every process it started are killed. A `401` drops the cached token, and nothing is retried. Keep your mirrors' layout, locks and eviction in your service.
+
 ## Call GitHub as the App
 
 ```go
@@ -163,7 +204,7 @@ This is `ExampleWithTrace`. A request that started the signature reports `miss`,
 | A token for each installation, permissions and repositories, reused until 10 minutes before `ExpiresAt`, one request for concurrent callers | `*APIError` when GitHub answers 401, 403, 404 or 422 |
 | `Token.Permissions` and `Token.Repositories` as GitHub granted them | `ErrWiderGrant` for a grant beyond the request, apart from `metadata: read`; the token is revoked |
 | Errors, printed or logged tokens, and `Trace` arguments without a JWT, a token value or the key | `ErrInvalidKey`, `ErrInvalidConfig` or `ErrInvalidRequest` before anything is sent |
-| Calls as the App through `Transport`, or with a token through `InstallationTransport`, each credential sent to the base URL's scheme and host only | `ErrInvalidRequest` for another host or scheme, a redirect there, or a request with its own `Authorization`; nothing is sent, and no token is asked for |
+| Calls as the App through `Transport`, or with a token through `InstallationTransport`, each credential sent to the base URL's scheme and host only; through `Git`, the token in git's environment for the git host only, never in its arguments or a file | `ErrInvalidRequest` for another host or scheme, a redirect there, or a request with its own `Authorization`; nothing is sent, and no token is asked for |
 
 ## Verify a webhook delivery
 
