@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.2](https://github.com/Depthmark/go-ghkit/compare/azure/v0.2.1...azure/v0.2.2) (2026-12-18)
+
+
+### Features
+
+* call GitHub with an installation token through a host-pinned transport ([#29](https://github.com/Depthmark/go-ghkit/issues/29)) ([0b86fd6](https://github.com/Depthmark/go-ghkit/commit/0b86fd6b4e0df65bed42b78171d9b15f193da5fa))
+
 ## [0.2.1](https://github.com/Depthmark/go-ghkit/compare/azure/v0.2.0...azure/v0.2.1) (2026-12-03)
 
 
