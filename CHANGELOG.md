@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.2.2](https://github.com/Depthmark/go-ghkit/compare/v0.2.1...v0.2.2) (2026-12-19)
+
+
+### Features
+
+* call GitHub with an installation token through a host-pinned transport ([#29](https://github.com/Depthmark/go-ghkit/issues/29)) ([0b86fd6](https://github.com/Depthmark/go-ghkit/commit/0b86fd6b4e0df65bed42b78171d9b15f193da5fa))
+* **checkrun:** fit check-run output within GitHub's limits ([#32](https://github.com/Depthmark/go-ghkit/issues/32)) ([0fdf66d](https://github.com/Depthmark/go-ghkit/commit/0fdf66db64f660d6ded11f50bb0bb518b3084541))
+* **ratelimit:** pace each installation's GitHub requests ([#33](https://github.com/Depthmark/go-ghkit/issues/33)) ([04a0960](https://github.com/Depthmark/go-ghkit/commit/04a0960d9a003e9e0fbee49b34a465f34c4f1f19))
+* **ratelimit:** report GitHub's rate-limit answer and request ID ([#36](https://github.com/Depthmark/go-ghkit/issues/36)) ([a076b92](https://github.com/Depthmark/go-ghkit/commit/a076b92a0c7437f89a7c57fe0d31e30ada2ba16f))
+* run git with an installation token, traced ([#37](https://github.com/Depthmark/go-ghkit/issues/37)) ([8f7d8f0](https://github.com/Depthmark/go-ghkit/commit/8f7d8f00ebca1883c6522aa51eeb41a006496687))
+* trace installation token requests and revocations ([#34](https://github.com/Depthmark/go-ghkit/issues/34)) ([84f2e10](https://github.com/Depthmark/go-ghkit/commit/84f2e10e079e5850e1ccd4001e534321124801a6))
+* **webhook:** report which secret signed a delivery ([#35](https://github.com/Depthmark/go-ghkit/issues/35)) ([a19e246](https://github.com/Depthmark/go-ghkit/commit/a19e246f511e66f2519c5f32b72c3cc3135a5a45))
+
 ## [0.2.1](https://github.com/Depthmark/go-ghkit/compare/v0.2.0...v0.2.1) (2026-12-03)
 
 
