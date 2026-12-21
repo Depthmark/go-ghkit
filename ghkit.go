@@ -12,6 +12,8 @@
 // App's git host only. Trace reports each JWT request and signature, each
 // installation token request and revocation, and each git command with
 // the regions and lazy fetches git timed, for the service's own spans.
+// AuditTrace logs each token the App creates, refuses or revokes, named by
+// the hash GitHub's audit log records for it, never by its value.
 //
 // The package imports the standard library only.
 package ghkit

@@ -39,7 +39,7 @@ if err != nil {
 fmt.Println(tok.Permissions, tok.Repositories)
 ```
 
-This is `Example` in [`example_test.go`](example_test.go), run by `go test`. Leave `WithBaseURL` out for github.com; on GitHub Enterprise Server, pass `https://HOST/api/v3`. To keep the key in Azure Key Vault, use [`go-ghkit/azure`](azure/README.md); for another vault, implement `Signer`.
+This is `Example` in [`example_test.go`](example_test.go), run by `go test`. To ask by ID, set `RepositoryIDs` in place of `Repositories`: a repository keeps its ID when it is renamed or transferred, and the App then checks the grant by ID. Leave `WithBaseURL` out for github.com; on GitHub Enterprise Server, pass `https://HOST/api/v3`. To keep the key in Azure Key Vault, use [`go-ghkit/azure`](azure/README.md); for another vault, implement `Signer`.
 
 ## Call GitHub with an installation token
 
@@ -196,14 +196,59 @@ _, _ = app.InstallationToken(ctx, 42, ghkit.TokenRequest{
 
 This is `ExampleWithTrace`. A request that started the signature reports `miss`, one that waited on it `shared`, and one served from the cache `hit`; the signature runs on the context `JWTStart` returned to the request that started it, so its span nests under that request's. `TokenStart` and `TokenDone` report each installation token the same way, with the installation, the permissions and the repositories asked, and the token's exchange runs on the context `TokenStart` returned; `RevokeStart` and `RevokeDone` report each revocation.
 
+## Log each token for an audit
+
+```go
+pemBytes, apiURL := fakeGitHub() // the App's private key, and the GitHub API
+ctx := context.Background()
+
+signer, err := ghkit.NewPEMSigner(pemBytes)
+if err != nil {
+	log.Fatal(err)
+}
+// One line per token created, refused, revoked or failed, naming the
+// token by the hashed_token GitHub's audit log records, never by its
+// value. Set the Trace's other fields for your spans.
+logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{ReplaceAttr: dropTime}))
+app, err := ghkit.New(ghkit.AppID(12345), signer, ghkit.WithBaseURL(apiURL), ghkit.WithTrace(ghkit.AuditTrace(logger)))
+if err != nil {
+	log.Fatal(err)
+}
+
+// Ask by ID: a repository keeps its ID when renamed or transferred.
+tok, err := app.InstallationToken(ctx, 42, ghkit.TokenRequest{
+	Permissions:   map[string]string{"contents": "read"},
+	RepositoryIDs: []int64{123456789},
+})
+if err != nil {
+	log.Fatal(err)
+}
+// End the token once the job is done, rather than an hour later.
+if err := app.Revoke(ctx, tok); err != nil {
+	log.Fatal(err)
+}
+```
+
+This is `ExampleAuditTrace`; `dropTime` only keeps its output stable, so leave it out. `AuditTrace` logs one line per token exchange and per revocation, never one per request, since a token served from the cache logs nothing:
+
+| Message | Level | When |
+| --- | --- | --- |
+| `installation token created` | Info | GitHub granted no more than was asked |
+| `installation token refused` | Warn | GitHub granted more, or an answer the App cannot check, and the App revoked the token |
+| `installation token request failed` | Warn | No token: GitHub refused, or the key could not sign |
+| `installation token revoked` | Info | GitHub ended the token, for a call to `Revoke` (`reason: requested`) or a refused token (`reason: refused`) |
+| `installation token revocation failed` | Warn | GitHub did not end it |
+
+Each line holds `installation_id`, the `permissions` and the `repositories` or `repository_ids` asked and, once GitHub returned a token, its `hashed_token`, `granted_permissions`, `repository_selection`, `granted_repositories`, `granted_repository_ids` and `expires_at`, with any error under `error`. `hashed_token` is the token's SHA-256 in base64, the value GitHub's audit log records for the events the token performs, so a leaked token traces back to the line that minted it. Each line is logged on the caller's context, so a handler that reads the span from the context adds the job's trace ID. The same events reach your own code through `TokenExchanged` and `TokenRevoked`.
+
 ## What it guarantees
 
 | You get | Or an error, and no token |
 | --- | --- |
 | An App JWT with `iat` 60 seconds back and `exp` 9 minutes ahead, signed once for every caller until a minute before `exp` | `ErrSign` when the signer fails; nothing reaches GitHub |
 | A token for each installation, permissions and repositories, reused until 10 minutes before `ExpiresAt`, one request for concurrent callers | `*APIError` when GitHub answers 401, 403, 404 or 422 |
-| `Token.Permissions` and `Token.Repositories` as GitHub granted them | `ErrWiderGrant` for a grant beyond the request, apart from `metadata: read`; the token is revoked |
-| Errors, printed or logged tokens, and `Trace` arguments without a JWT, a token value or the key | `ErrInvalidKey`, `ErrInvalidConfig` or `ErrInvalidRequest` before anything is sent |
+| `Token.Permissions` and `Token.Repositories` as GitHub granted them | `ErrWiderGrant` for a grant beyond the request, apart from `metadata: read`, with repositories checked by ID when asked by ID; the token is revoked |
+| Errors, printed or logged tokens, `Trace` arguments and `AuditTrace` lines without a JWT, a token value or the key | `ErrInvalidKey`, `ErrInvalidConfig` or `ErrInvalidRequest` before anything is sent |
 | Calls as the App through `Transport`, or with a token through `InstallationTransport`, each credential sent to the base URL's scheme and host only; through `Git`, the token in git's environment for the git host only, never in its arguments or a file | `ErrInvalidRequest` for another host or scheme, a redirect there, or a request with its own `Authorization`; nothing is sent, and no token is asked for |
 
 ## Verify a webhook delivery
