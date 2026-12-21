@@ -14,13 +14,27 @@
       "prerelease": false,
       "exclude-paths": [
         ".github",
-        "azure"
+        "azure",
+        "vault"
       ]
     },
     "azure": {
       "release-type": "go",
       "package-name": "go-ghkit/azure",
       "component": "azure",
+      "include-component-in-tag": true,
+      "tag-separator": "/",
+      "initial-version": "0.1.0",
+      "changelog-type": "default",
+      "bump-minor-pre-major": true,
+      "bump-patch-for-minor-pre-major": true,
+      "draft": false,
+      "prerelease": false
+    },
+    "vault": {
+      "release-type": "go",
+      "package-name": "go-ghkit/vault",
+      "component": "vault",
       "include-component-in-tag": true,
       "tag-separator": "/",
       "initial-version": "0.1.0",
