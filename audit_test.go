@@ -100,6 +100,15 @@ func TestAuditTrace_LogsEachEventOnce(t *testing.T) {
 			"WARN installation token refused",
 			"WARN installation token revocation failed refused",
 		}},
+		{name: "a grant that does not decode", run: tokenOnce, setup: func(gh *fakeGitHub) {
+			gh.rawGrant = `{"token":"ghs_fake1","expires_at":"2026-11-30T13:00:00Z","permissions":{"contents":{"level":"read"}}}`
+		}, want: []string{
+			"WARN installation token refused",
+			"INFO installation token revoked refused",
+		}},
+		{name: "an answer cut short", run: tokenOnce, setup: func(gh *fakeGitHub) { gh.rawGrant = `{"token":"ghs_fake1",` }, want: []string{
+			"WARN installation token request failed",
+		}},
 		{name: "GitHub refuses the request", run: tokenOnce, setup: func(gh *fakeGitHub) { gh.tokenStatus = http.StatusForbidden }, want: []string{
 			"WARN installation token request failed",
 		}},

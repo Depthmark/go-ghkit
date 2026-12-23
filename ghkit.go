@@ -97,6 +97,7 @@ type settings struct {
 	httpClient  *http.Client
 	jwtLifetime time.Duration
 	trace       *Trace
+	traces      int // how many times WithTrace was given
 }
 
 // WithBaseURL sets the REST API base URL, for GitHub Enterprise Server. It
@@ -138,6 +139,10 @@ func New(issuer Issuer, signer Signer, opts ...Option) (*App, error) {
 	if s.jwtLifetime <= 0 || s.jwtLifetime > maxJWTLifetime {
 		return nil, fmt.Errorf("%w: the JWT lifetime must be above 0 and at most %s (got %s)",
 			ErrInvalidConfig, maxJWTLifetime, s.jwtLifetime)
+	}
+	if s.traces > 1 {
+		return nil, fmt.Errorf("%w: WithTrace is given %d times, and one Trace would silently replace the other; set every hook on one Trace",
+			ErrInvalidConfig, s.traces)
 	}
 	baseURL, err := checkBaseURL(s.baseURL)
 	if err != nil {

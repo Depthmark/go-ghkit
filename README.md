@@ -39,7 +39,9 @@ if err != nil {
 fmt.Println(tok.Permissions, tok.Repositories)
 ```
 
-This is `Example` in [`example_test.go`](example_test.go), run by `go test`. To ask by ID, set `RepositoryIDs` in place of `Repositories`: a repository keeps its ID when it is renamed or transferred, and the App then checks the grant by ID. Leave `WithBaseURL` out for github.com; on GitHub Enterprise Server, pass `https://HOST/api/v3`. To keep the key in Azure Key Vault, use [`go-ghkit/azure`](azure/README.md); for another vault, implement `Signer`.
+This is `Example` in [`example_test.go`](example_test.go), run by `go test`. Leave `WithBaseURL` out for github.com; on GitHub Enterprise Server, pass `https://HOST/api/v3`. To keep the key in Azure Key Vault, use [`go-ghkit/azure`](azure/README.md); for another vault, implement `Signer`.
+
+To ask by ID, set `RepositoryIDs` in place of `Repositories`: a repository keeps its ID when it is renamed or transferred, and the App then checks the grant by ID.
 
 ## Call GitHub with an installation token
 
@@ -239,7 +241,7 @@ This is `ExampleAuditTrace`; `dropTime` only keeps its output stable, so leave i
 | `installation token revoked` | Info | GitHub ended the token, for a call to `Revoke` (`reason: requested`) or a refused token (`reason: refused`) |
 | `installation token revocation failed` | Warn | GitHub did not end it |
 
-Each line holds `installation_id`, the `permissions` and the `repositories` or `repository_ids` asked and, once GitHub returned a token, its `hashed_token`, `granted_permissions`, `repository_selection`, `granted_repositories`, `granted_repository_ids` and `expires_at`, with any error under `error`. `hashed_token` is the token's SHA-256 in base64, the value GitHub's audit log records for the events the token performs, so a leaked token traces back to the line that minted it. Each line is logged on the caller's context, so a handler that reads the span from the context adds the job's trace ID. The same events reach your own code through `TokenExchanged` and `TokenRevoked`.
+Each line holds `installation_id`, the `permissions` and the `repositories` or `repository_ids` asked and, once GitHub returned a token, its `hashed_token`, `granted_permissions`, `repository_selection`, `granted_repositories`, `granted_repository_ids` and `expires_at`, with any error under `error`. `hashed_token` is the token's SHA-256 in base64, the value GitHub's audit log records for the events the token performs, so a leaked token traces back to the line that minted it. Each line is logged on the caller's context, so a handler that reads the span from the context adds the job's trace ID. The same events reach your own code through `TokenExchanged` and `TokenRevoked`. Set your span hooks on the `Trace` that `AuditTrace` returns: `New` refuses a second `WithTrace`, which would silently replace the first.
 
 ## What it guarantees
 

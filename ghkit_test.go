@@ -26,6 +26,8 @@ func TestNew_Refused(t *testing.T) {
 		{name: "JWT lifetime 0", issuer: AppID(1), signer: signer, opts: []Option{WithJWTLifetime(0)}},
 		{name: "negative JWT lifetime", issuer: AppID(1), signer: signer, opts: []Option{WithJWTLifetime(-time.Minute)}},
 		{name: "JWT lifetime above 10 minutes", issuer: AppID(1), signer: signer, opts: []Option{WithJWTLifetime(10*time.Minute + time.Second)}},
+		{name: "two Traces", issuer: AppID(1), signer: signer, opts: []Option{WithTrace(AuditTrace(nil)), WithTrace(&Trace{})}},
+		{name: "a Trace, then a nil one", issuer: AppID(1), signer: signer, opts: []Option{WithTrace(AuditTrace(nil)), WithTrace(nil)}},
 		{name: "http base URL off loopback", issuer: AppID(1), signer: signer, opts: []Option{WithBaseURL("http://api.github.com")}},
 		{name: "base URL with another scheme", issuer: AppID(1), signer: signer, opts: []Option{WithBaseURL("ftp://api.github.com")}},
 		{name: "base URL with a user", issuer: AppID(1), signer: signer, opts: []Option{WithBaseURL("https://user:pass@api.github.com")}},

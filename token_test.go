@@ -331,6 +331,42 @@ func TestInstallationToken_UnusableAnswerIsRefused(t *testing.T) {
 	}
 }
 
+func TestInstallationToken_UndecodableGrantIsRevokedAndRefused(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+	}{
+		{name: "a permission level that is an object", raw: `{"token":"ghs_fake1","expires_at":"2026-11-30T13:00:00Z","permissions":{"contents":{"level":"read"}}}`},
+		{name: "an expiry that is a number", raw: `{"expires_at":1796043600,"token":"ghs_fake1","permissions":{"contents":"read"}}`},
+		{name: "a repository list that is an object", raw: `{"repositories":{},"token":"ghs_fake1","expires_at":"2026-11-30T13:00:00Z","permissions":{"contents":"read"}}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gh := newFakeGitHub(t)
+			gh.rawGrant = tt.raw
+			app, _ := newTestApp(t, gh.URL, testSigner(t))
+
+			tok, err := app.InstallationToken(context.Background(), 42, readContents())
+			if !errors.Is(err, ErrUnexpectedResponse) {
+				t.Fatalf("error = %v, want ErrUnexpectedResponse", err)
+			}
+			if tok.Value != "" {
+				t.Fatalf("got token %q with the error", tok.Value)
+			}
+			assertNoSecret(t, err, testKeyPEM(t))
+			if revoked := gh.revokedTokens(); !slices.Equal(revoked, []string{"ghs_fake1"}) {
+				t.Errorf("revoked %v, want [ghs_fake1]", revoked)
+			}
+
+			// Nothing was cached: the next caller asks GitHub again.
+			_, _ = app.InstallationToken(context.Background(), 42, readContents())
+			if n := gh.tokenRequests.Load(); n != 2 {
+				t.Errorf("token requests = %d, want 2", n)
+			}
+		})
+	}
+}
+
 func TestInstallationToken_MalformedAnswerIsRefused(t *testing.T) {
 	app, _ := newTestApp(t, newJSONServer(t, http.StatusCreated, `{"token":`), testSigner(t))
 

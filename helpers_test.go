@@ -178,6 +178,9 @@ type fakeGitHub struct {
 	// metadata: read, and names repository ID n "repo<n>". An empty Token
 	// or ExpiresAt gets the default, and "-" in either sends none.
 	grant func(tokenBody) grantJSON
+	// rawGrant, when set, is the body of each 201 to a token request, for
+	// an answer grantJSON cannot hold.
+	rawGrant string
 
 	lookups       atomic.Int32
 	tokenRequests atomic.Int32
@@ -266,6 +269,12 @@ func (f *fakeGitHub) token(w http.ResponseWriter, r *http.Request) {
 	f.mu.Unlock()
 	if f.tokenStatus != 0 {
 		f.refuse(w, r, f.tokenStatus)
+		return
+	}
+	if f.rawGrant != "" {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(f.rawGrant))
 		return
 	}
 

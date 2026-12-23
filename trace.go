@@ -163,7 +163,12 @@ type Trace struct {
 }
 
 // WithTrace reports the App's events to t. New copies t, so changing it
-// afterwards changes nothing.
+// afterwards changes nothing. Give it once: New refuses a second WithTrace
+// with ErrInvalidConfig, since one Trace would silently replace the other
+// and drop its events, such as AuditTrace's lines.
 func WithTrace(t *Trace) Option {
-	return func(s *settings) { s.trace = t }
+	return func(s *settings) {
+		s.trace = t
+		s.traces++
+	}
 }

@@ -392,30 +392,31 @@ type tokenAnswer struct {
 
 func (a *App) createToken(ctx context.Context, installationID int64, s scope) (Token, error) {
 	answer, err := a.requestToken(ctx, installationID, s)
-	if err != nil {
-		a.exchanged(ctx, s, tokenAnswer{}, err)
-		return Token{}, err
+	var tok Token
+	if err == nil {
+		if tok, err = s.grant(answer); err != nil {
+			err = fmt.Errorf("%s: %w", s.op, err)
+		}
 	}
-
-	tok, err := s.grant(answer)
-	if err != nil {
-		err = fmt.Errorf("%s: %w", s.op, err)
-		a.exchanged(ctx, s, answer, err)
+	a.exchanged(ctx, s, answer, err)
+	if err == nil {
+		a.storeToken(tok)
+		return tok, nil
+	}
+	if answer.Token != "" {
 		// The token is never handed out, yet GitHub would honour it for an
 		// hour: end it now. If that fails the caller still gets the refusal
 		// and nothing holds the token, so the error changes nothing.
 		revokeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), revokeTimeout)
 		defer cancel()
 		_ = a.revoke(revokeCtx, answer.Token, installationID, true)
-		return Token{}, err
 	}
-	a.exchanged(ctx, s, answer, nil)
-	a.storeToken(tok)
-	return tok, nil
+	return Token{}, err
 }
 
-// requestToken asks GitHub for a token narrowed to s, and returns an
-// answer that holds one.
+// requestToken asks GitHub for a token narrowed to s. Its answer may hold a
+// token beside an error, when another field did not decode: GitHub granted
+// that token, so the caller revokes it.
 func (a *App) requestToken(ctx context.Context, installationID int64, s scope) (tokenAnswer, error) {
 	appJWT, err := a.appJWT(ctx)
 	if err != nil {
@@ -433,7 +434,7 @@ func (a *App) requestToken(ctx context.Context, installationID int64, s scope) (
 	var answer tokenAnswer
 	path := "/app/installations/" + strconv.FormatInt(installationID, 10) + "/access_tokens"
 	if err := a.call(ctx, s.op, http.MethodPost, path, appJWT, body, http.StatusCreated, &answer); err != nil {
-		return tokenAnswer{}, err
+		return answer, err
 	}
 	if answer.Token == "" {
 		return tokenAnswer{}, fmt.Errorf("%w: %s: the answer has no token", ErrUnexpectedResponse, s.op)
@@ -442,7 +443,7 @@ func (a *App) requestToken(ctx context.Context, installationID int64, s scope) (
 }
 
 // exchanged reports how a token exchange ended to TokenExchanged, with
-// GitHub's answer when it holds a token, and a zero answer when not.
+// what GitHub granted when its answer holds a token.
 func (a *App) exchanged(ctx context.Context, s scope, answer tokenAnswer, err error) {
 	if a.trace.TokenExchanged == nil {
 		return

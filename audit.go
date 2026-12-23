@@ -32,8 +32,9 @@ import (
 // Each line is logged on the hook's context, the caller's that started
 // the exchange, so a handler that reads the span from the context adds
 // the job's trace ID. The Trace sets TokenExchanged and TokenRevoked only:
-// set its other fields for spans before passing it to WithTrace. A nil
-// logger is slog.Default(), so no audit line is dropped.
+// set its other fields for spans before passing it to WithTrace, which New
+// accepts once. A nil logger is slog.Default(), so no audit line is
+// dropped.
 func AuditTrace(logger *slog.Logger) *Trace {
 	if logger == nil {
 		logger = slog.Default()
