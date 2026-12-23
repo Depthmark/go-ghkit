@@ -72,7 +72,7 @@ The commands below use the default mount paths, `transit` and `kubernetes`, and 
 | --- | --- |
 | Nothing sent to Vault and no token read before the first signature | `ErrInvalidConfig` for an address that is not https, a bad mount path, role or key name, an empty `TokenFile`, or a `CACertFile` with no certificate |
 | One login for concurrent signatures, its Vault token kept until three quarters of its lease, the token file read again at each login | `ErrLoginRefused` naming the role, Vault's status and messages, and the usual cause |
-| One sign call per App JWT, `prehashed` with `sha2-256` and `pkcs1v15`, at most 4 seconds, never retried | `ErrSignRefused` the same way, and the Vault token forgotten, so the next signature logs in again |
+| One sign call per App JWT, `prehashed` with `sha2-256` and `pkcs1v15`, at most 4 seconds, never retried | `ErrSignRefused` the same way; after a 403 only, the Vault token is forgotten, so the next signature logs in again |
 | The Vault token sent to `Address` only, over TLS 1.2 or later, with no redirect followed | `ErrUnexpectedAnswer` for an answer with no token or no signature, or larger than 64 KiB |
 | Errors and `Key.String` without the service account token, the Vault token or the digest | A connection error naming the address, for a Vault that does not answer or a certificate that does not verify |
 

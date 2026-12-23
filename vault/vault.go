@@ -88,8 +88,9 @@ var (
 
 	// ErrSignRefused marks a sign request that Vault answered with an error
 	// status: the token's policy does not allow it, or the key cannot sign
-	// RS256. The Key forgets its Vault token, so the next signature logs in
-	// again.
+	// RS256. After a 403 the Key forgets its Vault token, so the next
+	// signature logs in again; any other status says nothing against the
+	// token, so the Key keeps it.
 	ErrSignRefused = errors.New("vault refused to sign")
 
 	// ErrUnexpectedAnswer marks a 200 answer from Vault that this package
@@ -253,6 +254,9 @@ func (k *Key) String() string {
 	return fmt.Sprintf("Transit key %s/keys/%s at %s as role %s/%s", k.mount, k.name, k.address, k.authMount, k.role)
 }
 
+// GoString is String, so %#v does not print the Vault token either.
+func (k *Key) GoString() string { return k.String() }
+
 // SignRS256 implements ghkit.Signer with Transit's sign operation: the
 // digest, prehashed, sha2-256, pkcs1v15. It logs in first when the Key holds
 // no Vault token, or one past three quarters of its lease.
@@ -283,10 +287,15 @@ func (k *Key) SignRS256(ctx context.Context, digest []byte) ([]byte, error) {
 	if err := k.call(ctx, path, token, body, &answer); err != nil {
 		var refused *statusError
 		if errors.As(err, &refused) {
-			// The token may have been revoked or have expired early, and a
-			// policy fixed since may allow the next one: log in again next
-			// time rather than keep a token Vault refused.
-			k.forget(token)
+			// Vault answers 403 for a token that was revoked or expired
+			// early, and for one whose policies do not allow the sign,
+			// which its role may have gained since: log in again next time.
+			// A bad key, a rate limit or a sealed Vault does not void the
+			// token, and a login for each failed signature would load Vault
+			// and leave a live token behind.
+			if refused.status == http.StatusForbidden {
+				k.forget(token)
+			}
 			return nil, fmt.Errorf("%w: signing with %s: %s", ErrSignRefused, k, refused.describe(signHint(refused.status, path)))
 		}
 		return nil, fmt.Errorf("vault: signing with %s: %w", k, err)

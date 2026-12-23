@@ -482,14 +482,17 @@ func TestKey_SignRS256_RefusedLogin(t *testing.T) {
 
 func TestKey_SignRS256_RefusedSign(t *testing.T) {
 	tests := []struct {
-		name     string
-		status   int
-		wantHint string
+		name       string
+		status     int
+		wantHint   string
+		wantLogins int // for the refused signature and the next one
 	}{
-		{name: "policy without update", status: http.StatusForbidden, wantHint: "does not allow update on transit/sign/github-app"},
-		{name: "not an RSA key", status: http.StatusBadRequest, wantHint: "must be an RSA key"},
-		{name: "no Transit at the mount", status: http.StatusNotFound, wantHint: "no Transit engine"},
-		{name: "sealed", status: http.StatusServiceUnavailable, wantHint: "sealed"},
+		{name: "policy without update", status: http.StatusForbidden, wantHint: "does not allow update on transit/sign/github-app", wantLogins: 2},
+		{name: "not an RSA key", status: http.StatusBadRequest, wantHint: "must be an RSA key", wantLogins: 1},
+		{name: "no Transit at the mount", status: http.StatusNotFound, wantHint: "no Transit engine", wantLogins: 1},
+		{name: "rate limited", status: http.StatusTooManyRequests, wantHint: "rate-limiting", wantLogins: 1},
+		{name: "server error", status: http.StatusInternalServerError, wantLogins: 1},
+		{name: "sealed", status: http.StatusServiceUnavailable, wantHint: "sealed", wantLogins: 1},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -511,13 +514,14 @@ func TestKey_SignRS256_RefusedSign(t *testing.T) {
 				t.Errorf("error %q holds the Vault token or spans lines", msg)
 			}
 
-			// Vault refused the token: the next signature logs in again.
+			// Only a 403 is about the token: the next signature logs in
+			// again after one, and reuses the token after any other status.
 			f.set(func(f *fakeVault) { f.signStatus = 0 })
 			if _, err := k.SignRS256(context.Background(), testDigest()); err != nil {
 				t.Fatalf("SignRS256 after the refusal: %v", err)
 			}
-			if logins, _ := f.counts(); logins != 2 {
-				t.Fatalf("logins = %d, want 2: the refused token must be forgotten", logins)
+			if logins, _ := f.counts(); logins != tt.wantLogins {
+				t.Fatalf("logins = %d, want %d", logins, tt.wantLogins)
 			}
 		})
 	}
@@ -737,6 +741,11 @@ func TestKey_StringHoldsNoSecret(t *testing.T) {
 	want := "Transit key transit/keys/github-app at " + cfg.Address + " as role kubernetes/github-sts"
 	if s != want {
 		t.Fatalf("String() = %q, want %q", s, want)
+	}
+	for _, verb := range []string{"%v", "%+v", "%#v", "%s"} {
+		if got := fmt.Sprintf(verb, k); got != want {
+			t.Errorf("Sprintf(%q) = %q, want %q", verb, got, want)
+		}
 	}
 	if strings.Contains(s, "hvs.") || strings.Contains(s, testJWT) {
 		t.Fatalf("String() = %q holds a token", s)
