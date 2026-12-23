@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.3](https://github.com/Depthmark/go-ghkit/compare/v0.2.2...v0.2.3) (2026-12-23)
+
+
+### Features
+
+* log each installation token for an audit, and ask for repositories by ID ([#39](https://github.com/Depthmark/go-ghkit/issues/39)) ([fee17ee](https://github.com/Depthmark/go-ghkit/commit/fee17ee75b5b1a82f41dd0a3c0750eca8e309c19))
+
 ## [0.2.2](https://github.com/Depthmark/go-ghkit/compare/v0.2.1...v0.2.2) (2026-12-19)
 
 
