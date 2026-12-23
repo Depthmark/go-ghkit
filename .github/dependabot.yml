@@ -19,6 +19,15 @@ updates:
         patterns:
           - "*"
 
+  - package-ecosystem: gomod
+    directory: /vault
+    schedule:
+      interval: weekly
+    groups:
+      vault-dependencies:
+        patterns:
+          - "*"
+
   - package-ecosystem: github-actions
     directory: /
     schedule:

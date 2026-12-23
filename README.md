@@ -39,7 +39,7 @@ if err != nil {
 fmt.Println(tok.Permissions, tok.Repositories)
 ```
 
-This is `Example` in [`example_test.go`](example_test.go), run by `go test`. Leave `WithBaseURL` out for github.com; on GitHub Enterprise Server, pass `https://HOST/api/v3`. To keep the key in Azure Key Vault, use [`go-ghkit/azure`](azure/README.md); for another vault, implement `Signer`.
+This is `Example` in [`example_test.go`](example_test.go), run by `go test`. Leave `WithBaseURL` out for github.com; on GitHub Enterprise Server, pass `https://HOST/api/v3`. To keep the key in Azure Key Vault, use [`go-ghkit/azure`](azure/README.md); in HashiCorp Vault Transit, use [`go-ghkit/vault`](vault/README.md); for another vault, implement `Signer`.
 
 ## Call GitHub with an installation token
 
