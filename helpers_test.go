@@ -141,11 +141,13 @@ func verifyJWT(pub *rsa.PublicKey, token string) (jwtClaims, error) {
 
 // tokenBody is what the App posts for a token.
 type tokenBody struct {
-	Permissions  map[string]string `json:"permissions"`
-	Repositories []string          `json:"repositories"`
+	Permissions   map[string]string `json:"permissions"`
+	Repositories  []string          `json:"repositories"`
+	RepositoryIDs []int64           `json:"repository_ids"`
 }
 
 type repoJSON struct {
+	ID   int64  `json:"id,omitempty"`
 	Name string `json:"name"`
 }
 
@@ -173,9 +175,12 @@ type fakeGitHub struct {
 
 	expiresAt time.Time // of each token; zero is testNow plus an hour
 	// grant answers a token request; nil grants the request plus
-	// metadata: read. An empty Token or ExpiresAt gets the default, and
-	// "-" in either sends none.
+	// metadata: read, and names repository ID n "repo<n>". An empty Token
+	// or ExpiresAt gets the default, and "-" in either sends none.
 	grant func(tokenBody) grantJSON
+	// rawGrant, when set, is the body of each 201 to a token request, for
+	// an answer grantJSON cannot hold.
+	rawGrant string
 
 	lookups       atomic.Int32
 	tokenRequests atomic.Int32
@@ -266,6 +271,12 @@ func (f *fakeGitHub) token(w http.ResponseWriter, r *http.Request) {
 		f.refuse(w, r, f.tokenStatus)
 		return
 	}
+	if f.rawGrant != "" {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(f.rawGrant))
+		return
+	}
 
 	var answer grantJSON
 	if f.grant != nil {
@@ -277,6 +288,12 @@ func (f *fakeGitHub) token(w http.ResponseWriter, r *http.Request) {
 			answer.RepositorySelection = "selected"
 			for _, name := range body.Repositories {
 				answer.Repositories = append(answer.Repositories, repoJSON{Name: name})
+			}
+		}
+		if body.RepositoryIDs != nil {
+			answer.RepositorySelection = "selected"
+			for _, id := range body.RepositoryIDs {
+				answer.Repositories = append(answer.Repositories, repoJSON{ID: id, Name: "repo" + strconv.FormatInt(id, 10)})
 			}
 		}
 	}

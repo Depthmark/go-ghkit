@@ -331,6 +331,42 @@ func TestInstallationToken_UnusableAnswerIsRefused(t *testing.T) {
 	}
 }
 
+func TestInstallationToken_UndecodableGrantIsRevokedAndRefused(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+	}{
+		{name: "a permission level that is an object", raw: `{"token":"ghs_fake1","expires_at":"2026-11-30T13:00:00Z","permissions":{"contents":{"level":"read"}}}`},
+		{name: "an expiry that is a number", raw: `{"expires_at":1796043600,"token":"ghs_fake1","permissions":{"contents":"read"}}`},
+		{name: "a repository list that is an object", raw: `{"repositories":{},"token":"ghs_fake1","expires_at":"2026-11-30T13:00:00Z","permissions":{"contents":"read"}}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gh := newFakeGitHub(t)
+			gh.rawGrant = tt.raw
+			app, _ := newTestApp(t, gh.URL, testSigner(t))
+
+			tok, err := app.InstallationToken(context.Background(), 42, readContents())
+			if !errors.Is(err, ErrUnexpectedResponse) {
+				t.Fatalf("error = %v, want ErrUnexpectedResponse", err)
+			}
+			if tok.Value != "" {
+				t.Fatalf("got token %q with the error", tok.Value)
+			}
+			assertNoSecret(t, err, testKeyPEM(t))
+			if revoked := gh.revokedTokens(); !slices.Equal(revoked, []string{"ghs_fake1"}) {
+				t.Errorf("revoked %v, want [ghs_fake1]", revoked)
+			}
+
+			// Nothing was cached: the next caller asks GitHub again.
+			_, _ = app.InstallationToken(context.Background(), 42, readContents())
+			if n := gh.tokenRequests.Load(); n != 2 {
+				t.Errorf("token requests = %d, want 2", n)
+			}
+		})
+	}
+}
+
 func TestInstallationToken_MalformedAnswerIsRefused(t *testing.T) {
 	app, _ := newTestApp(t, newJSONServer(t, http.StatusCreated, `{"token":`), testSigner(t))
 
@@ -374,6 +410,15 @@ func TestInstallationToken_InvalidRequestsAreRefusedBeforeGitHub(t *testing.T) {
 		{name: "empty repository name", id: 42, req: TokenRequest{Permissions: map[string]string{"contents": "read"}, Repositories: []string{""}}},
 		{name: "501 repositories", id: 42, req: TokenRequest{Permissions: map[string]string{"contents": "read"},
 			Repositories: many(maxRepositories+1, func(i int) string { return "repo" + strconv.Itoa(i) })}},
+		{name: "names and IDs together", id: 42, req: TokenRequest{Permissions: map[string]string{"contents": "read"},
+			Repositories: []string{"go-ghkit"}, RepositoryIDs: []int64{7}}},
+		{name: "an empty name list beside IDs", id: 42, req: TokenRequest{Permissions: map[string]string{"contents": "read"},
+			Repositories: []string{}, RepositoryIDs: []int64{7}}},
+		{name: "empty repository ID list", id: 42, req: TokenRequest{Permissions: map[string]string{"contents": "read"}, RepositoryIDs: []int64{}}},
+		{name: "repository ID 0", id: 42, req: TokenRequest{Permissions: map[string]string{"contents": "read"}, RepositoryIDs: []int64{7, 0}}},
+		{name: "negative repository ID", id: 42, req: TokenRequest{Permissions: map[string]string{"contents": "read"}, RepositoryIDs: []int64{-7}}},
+		{name: "501 repository IDs", id: 42, req: TokenRequest{Permissions: map[string]string{"contents": "read"},
+			RepositoryIDs: manyIDs(maxRepositories + 1)}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -579,4 +624,118 @@ func TestToken_PrintingHidesTheValue(t *testing.T) {
 			t.Errorf("%s hides the permissions too: %s", name, out)
 		}
 	}
+}
+
+// manyIDs returns the repository IDs 1 to n.
+func manyIDs(n int) []int64 {
+	ids := make([]int64, n)
+	for i := range ids {
+		ids[i] = int64(i + 1)
+	}
+	return ids
+}
+
+func TestInstallationToken_ByRepositoryIDs(t *testing.T) {
+	gh := newFakeGitHub(t)
+	app, _ := newTestApp(t, gh.URL, testSigner(t))
+	ask := func(req TokenRequest) Token {
+		t.Helper()
+		tok, err := app.InstallationToken(context.Background(), 42, req)
+		if err != nil {
+			t.Fatalf("InstallationToken(%+v): %v", req, err)
+		}
+		return tok
+	}
+
+	tok := ask(TokenRequest{Permissions: map[string]string{"contents": "read"}, RepositoryIDs: []int64{9, 7, 9}})
+	bodies := gh.tokenBodies()
+	if len(bodies) != 1 {
+		t.Fatalf("GitHub received %d token requests, want 1", len(bodies))
+	}
+	if want := []int64{7, 9}; !slices.Equal(bodies[0].RepositoryIDs, want) || bodies[0].Repositories != nil {
+		t.Errorf("requested repository_ids %v and repositories %v, want %v, sorted with duplicates removed, and no names",
+			bodies[0].RepositoryIDs, bodies[0].Repositories, want)
+	}
+	if want := []string{"repo7", "repo9"}; !slices.Equal(tok.Repositories, want) {
+		t.Errorf("granted repositories = %v, want %v", tok.Repositories, want)
+	}
+
+	// The same IDs in another order are cached; the same repositories by
+	// name are another request.
+	if got := ask(TokenRequest{Permissions: map[string]string{"contents": "read"}, RepositoryIDs: []int64{7, 9}}); got.Value != tok.Value {
+		t.Errorf("same IDs reordered got %q, want %q", got.Value, tok.Value)
+	}
+	ask(TokenRequest{Permissions: map[string]string{"contents": "read"}, Repositories: []string{"repo7", "repo9"}})
+	if n := gh.tokenRequests.Load(); n != 2 {
+		t.Fatalf("token requests = %d, want 2", n)
+	}
+	if body := gh.tokenBodies()[1]; body.RepositoryIDs != nil {
+		t.Errorf("a request by name sent repository_ids %v", body.RepositoryIDs)
+	}
+}
+
+func TestInstallationToken_GrantIsCheckedByID(t *testing.T) {
+	tests := []struct {
+		name    string
+		answer  grantJSON
+		wantErr error
+	}{
+		{name: "an ID not requested", wantErr: ErrWiderGrant, answer: grantJSON{
+			RepositorySelection: "selected", Repositories: []repoJSON{{ID: 7, Name: "repo7"}, {ID: 8, Name: "repo9"}},
+		}},
+		{name: "a repository listed without its ID", wantErr: ErrWiderGrant, answer: grantJSON{
+			RepositorySelection: "selected", Repositories: []repoJSON{{ID: 7, Name: "repo7"}, {Name: "repo9"}},
+		}},
+		{name: "every repository", wantErr: ErrWiderGrant, answer: grantJSON{RepositorySelection: "all"}},
+		{name: "no repositories listed", wantErr: ErrUnexpectedResponse, answer: grantJSON{RepositorySelection: "selected"}},
+	}
+	keyPEM := testKeyPEM(t)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gh := newFakeGitHub(t)
+			gh.grant = func(tokenBody) grantJSON {
+				answer := tt.answer
+				answer.Permissions = map[string]string{"contents": "read"}
+				return answer
+			}
+			app, _ := newTestApp(t, gh.URL, testSigner(t))
+
+			tok, err := app.InstallationToken(context.Background(), 42, TokenRequest{
+				Permissions:   map[string]string{"contents": "read"},
+				RepositoryIDs: []int64{7, 9},
+			})
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("error = %v, want %v", err, tt.wantErr)
+			}
+			if tok.Value != "" {
+				t.Fatalf("got token %q with the error", tok.Value)
+			}
+			assertNoSecret(t, err, keyPEM)
+			if revoked := gh.revokedTokens(); !slices.Equal(revoked, []string{"ghs_fake1"}) {
+				t.Errorf("revoked %v, want [ghs_fake1]", revoked)
+			}
+		})
+	}
+
+	t.Run("the IDs requested, under new names", func(t *testing.T) {
+		gh := newFakeGitHub(t)
+		gh.grant = func(tokenBody) grantJSON {
+			return grantJSON{
+				Permissions:         map[string]string{"contents": "read"},
+				RepositorySelection: "selected",
+				Repositories:        []repoJSON{{ID: 7, Name: "renamed"}, {ID: 9, Name: "transferred"}},
+			}
+		}
+		app, _ := newTestApp(t, gh.URL, testSigner(t))
+		tok, err := app.InstallationToken(context.Background(), 42, TokenRequest{
+			Permissions:   map[string]string{"contents": "read"},
+			RepositoryIDs: []int64{7, 9},
+		})
+		if err != nil {
+			t.Fatalf("InstallationToken: %v", err)
+		}
+		if want := []string{"renamed", "transferred"}; !slices.Equal(tok.Repositories, want) {
+			t.Errorf("granted repositories = %v, want %v", tok.Repositories, want)
+		}
+	})
 }

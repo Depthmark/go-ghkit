@@ -57,9 +57,16 @@ type TokenRequest struct {
 	Permissions map[string]string
 
 	// Repositories names the repositories the token may reach, without
-	// their owner. Nil reaches every repository the installation can; an
-	// empty list that is not nil is refused, rather than read as "all".
+	// their owner. Nil reaches every repository the installation can,
+	// unless RepositoryIDs is set; an empty list that is not nil is
+	// refused, rather than read as "all".
 	Repositories []string
+
+	// RepositoryIDs gives the IDs of the repositories the token may reach,
+	// in place of their names: a name changes when a repository is renamed
+	// or transferred, its ID never does. An empty list that is not nil is
+	// refused, and so is a request that sets both fields.
+	RepositoryIDs []int64
 }
 
 // Token is an installation token and what GitHub granted it. Printing or
@@ -77,7 +84,8 @@ type Token struct {
 	// of an installation on all of them.
 	Repositories []string
 
-	key string // the cache entry the token came from
+	key            string // the cache entry the token came from
+	installationID int64  // for the revocation's Trace hook
 }
 
 // String implements fmt.Stringer, without Value.
@@ -130,7 +138,7 @@ func (a *App) InstallationToken(ctx context.Context, installationID int64, req T
 func (a *App) token(ctx context.Context, installationID int64, s scope) (tok Token, err error) {
 	var info TokenScope
 	if a.trace.TokenStart != nil || a.trace.TokenDone != nil {
-		info = s.info(installationID)
+		info = s.info()
 	}
 	if a.trace.TokenStart != nil {
 		ctx = a.trace.TokenStart(ctx, info)
@@ -179,7 +187,7 @@ func (a *App) Revoke(ctx context.Context, tok Token) error {
 		return fmt.Errorf("%w: the token to revoke is empty", ErrInvalidRequest)
 	}
 	a.forget(tok)
-	return a.revoke(ctx, tok.Value)
+	return a.revoke(ctx, tok.Value, tok.installationID, false)
 }
 
 // forget drops tok from the cache, unless the cache already holds another
@@ -192,12 +200,27 @@ func (a *App) forget(tok Token) {
 	}
 }
 
-func (a *App) revoke(ctx context.Context, value string) (err error) {
+// revoke ends the token value of installation installationID, 0 when
+// unknown; refused says the App refused the token rather than a caller
+// passing it to Revoke.
+func (a *App) revoke(ctx context.Context, value string, installationID int64, refused bool) (err error) {
 	if a.trace.RevokeStart != nil {
 		ctx = a.trace.RevokeStart(ctx)
 	}
-	if a.trace.RevokeDone != nil {
-		defer func() { a.trace.RevokeDone(ctx, err) }()
+	if a.trace.TokenRevoked != nil || a.trace.RevokeDone != nil {
+		defer func() {
+			if a.trace.TokenRevoked != nil {
+				a.trace.TokenRevoked(ctx, TokenRevocation{
+					InstallationID: installationID,
+					HashedToken:    hashToken(value),
+					Refused:        refused,
+					Err:            err,
+				})
+			}
+			if a.trace.RevokeDone != nil {
+				a.trace.RevokeDone(ctx, err)
+			}
+		}()
 	}
 	err = a.call(ctx, "revoking an installation token", http.MethodDelete, "/installation/token", value, nil, http.StatusNoContent, nil)
 	var apiErr *APIError
@@ -208,17 +231,31 @@ func (a *App) revoke(ctx context.Context, value string) (err error) {
 }
 
 // info is what s asks for, for a Trace hook: copies, and no token.
-func (s scope) info(installationID int64) TokenScope {
-	return TokenScope{InstallationID: installationID, Permissions: maps.Clone(s.permissions), Repositories: slices.Clone(s.repositories)}
+func (s scope) info() TokenScope {
+	return TokenScope{
+		InstallationID: s.installationID,
+		Permissions:    maps.Clone(s.permissions),
+		Repositories:   slices.Clone(s.repositories),
+		RepositoryIDs:  slices.Clone(s.repositoryIDs),
+	}
 }
 
 // scope is a TokenRequest that passed validation.
 type scope struct {
-	key          string // the cache key: installation, permissions, repositories
-	op           string // what an error says the App was doing
-	permissions  map[string]string
-	repositories []string        // as GitHub receives them; nil for every repository
-	allowed      map[string]bool // lowercase repository names, when repositories is not nil
+	key            string // the cache key: installation, permissions, repositories
+	op             string // what an error says the App was doing
+	installationID int64
+	permissions    map[string]string
+	repositories   []string        // as GitHub receives them; nil unless asked by name
+	allowed        map[string]bool // lowercase repository names, when repositories is not nil
+	repositoryIDs  []int64         // as GitHub receives them; nil unless asked by ID
+	allowedIDs     map[int64]bool  // when repositoryIDs is not nil
+}
+
+// byRepository says whether s names its repositories, by name or by ID,
+// rather than reach every repository of the installation.
+func (s scope) byRepository() bool {
+	return s.repositories != nil || s.repositoryIDs != nil
 }
 
 func newScope(installationID int64, req TokenRequest) (scope, error) {
@@ -233,8 +270,9 @@ func newScope(installationID int64, req TokenRequest) (scope, error) {
 	}
 
 	s := scope{
-		op:          fmt.Sprintf("creating an installation token for installation %d", installationID),
-		permissions: make(map[string]string, len(req.Permissions)),
+		op:             fmt.Sprintf("creating an installation token for installation %d", installationID),
+		installationID: installationID,
+		permissions:    make(map[string]string, len(req.Permissions)),
 	}
 	var key strings.Builder
 	key.WriteString(strconv.FormatInt(installationID, 10))
@@ -254,24 +292,44 @@ func newScope(installationID int64, req TokenRequest) (scope, error) {
 		key.WriteString(name + ":" + level)
 	}
 
+	var err error
+	switch {
+	case req.Repositories != nil && req.RepositoryIDs != nil:
+		// Which list would bound the token is GitHub's guess, not the
+		// caller's: refuse rather than send both.
+		return scope{}, fmt.Errorf("%w: name the repositories or give their IDs, not both", ErrInvalidRequest)
+	case req.RepositoryIDs != nil:
+		err = s.addRepositoryIDs(&key, req.RepositoryIDs)
+	default:
+		err = s.addRepositories(&key, req.Repositories)
+	}
+	if err != nil {
+		return scope{}, err
+	}
+	s.key = key.String()
+	return s, nil
+}
+
+// addRepositories narrows s to the repositories names lists, nil for
+// every repository, and writes them to the cache key.
+func (s *scope) addRepositories(key *strings.Builder, names []string) error {
 	key.WriteString(" repositories=")
-	if req.Repositories == nil {
+	if names == nil {
 		key.WriteByte('*')
-		s.key = key.String()
-		return s, nil
+		return nil
 	}
-	if len(req.Repositories) == 0 {
-		return scope{}, fmt.Errorf("%w: the repository list is empty; leave it nil to reach every repository", ErrInvalidRequest)
+	if len(names) == 0 {
+		return fmt.Errorf("%w: the repository list is empty; leave it nil to reach every repository", ErrInvalidRequest)
 	}
-	if len(req.Repositories) > maxRepositories {
-		return scope{}, fmt.Errorf("%w: %d repositories, more than the %d GitHub accepts", ErrInvalidRequest, len(req.Repositories), maxRepositories)
+	if len(names) > maxRepositories {
+		return fmt.Errorf("%w: %d repositories, more than the %d GitHub accepts", ErrInvalidRequest, len(names), maxRepositories)
 	}
 	// GitHub matches repository names regardless of case, so "Repo" and
 	// "repo" are one repository and one cache entry.
-	s.allowed = make(map[string]bool, len(req.Repositories))
-	for _, name := range req.Repositories {
+	s.allowed = make(map[string]bool, len(names))
+	for _, name := range names {
 		if err := checkRepoName(name); err != nil {
-			return scope{}, err
+			return err
 		}
 		lower := strings.ToLower(name)
 		if !s.allowed[lower] {
@@ -286,8 +344,38 @@ func newScope(installationID int64, req TokenRequest) (scope, error) {
 		}
 		key.WriteString(strings.ToLower(name))
 	}
-	s.key = key.String()
-	return s, nil
+	return nil
+}
+
+// addRepositoryIDs narrows s to the repositories ids lists, and writes
+// them to the cache key, apart from the key of the same repositories by
+// name.
+func (s *scope) addRepositoryIDs(key *strings.Builder, ids []int64) error {
+	key.WriteString(" repository_ids=")
+	if len(ids) == 0 {
+		return fmt.Errorf("%w: the repository ID list is empty; leave it nil to reach every repository", ErrInvalidRequest)
+	}
+	if len(ids) > maxRepositories {
+		return fmt.Errorf("%w: %d repository IDs, more than the %d GitHub accepts", ErrInvalidRequest, len(ids), maxRepositories)
+	}
+	s.allowedIDs = make(map[int64]bool, len(ids))
+	for _, id := range ids {
+		if id <= 0 {
+			return fmt.Errorf("%w: a repository ID must be positive (got %d)", ErrInvalidRequest, id)
+		}
+		if !s.allowedIDs[id] {
+			s.allowedIDs[id] = true
+			s.repositoryIDs = append(s.repositoryIDs, id)
+		}
+	}
+	slices.Sort(s.repositoryIDs)
+	for i, id := range s.repositoryIDs {
+		if i > 0 {
+			key.WriteByte(',')
+		}
+		key.WriteString(strconv.FormatInt(id, 10))
+	}
+	return nil
 }
 
 // tokenAnswer is GitHub's 201 to a token request.
@@ -297,44 +385,82 @@ type tokenAnswer struct {
 	Permissions         map[string]string `json:"permissions"`
 	RepositorySelection string            `json:"repository_selection"`
 	Repositories        []struct {
+		ID   int64  `json:"id"`
 		Name string `json:"name"`
 	} `json:"repositories"`
 }
 
 func (a *App) createToken(ctx context.Context, installationID int64, s scope) (Token, error) {
-	appJWT, err := a.appJWT(ctx)
-	if err != nil {
-		return Token{}, fmt.Errorf("%s: %w", s.op, err)
+	answer, err := a.requestToken(ctx, installationID, s)
+	var tok Token
+	if err == nil {
+		if tok, err = s.grant(answer); err != nil {
+			err = fmt.Errorf("%s: %w", s.op, err)
+		}
 	}
-	body, err := json.Marshal(struct {
-		Permissions  map[string]string `json:"permissions"`
-		Repositories []string          `json:"repositories,omitempty"`
-	}{s.permissions, s.repositories})
-	if err != nil {
-		return Token{}, fmt.Errorf("%s: encoding the request: %w", s.op, err)
+	a.exchanged(ctx, s, answer, err)
+	if err == nil {
+		a.storeToken(tok)
+		return tok, nil
 	}
-
-	var answer tokenAnswer
-	path := "/app/installations/" + strconv.FormatInt(installationID, 10) + "/access_tokens"
-	if err := a.call(ctx, s.op, http.MethodPost, path, appJWT, body, http.StatusCreated, &answer); err != nil {
-		return Token{}, err
-	}
-	if answer.Token == "" {
-		return Token{}, fmt.Errorf("%w: %s: the answer has no token", ErrUnexpectedResponse, s.op)
-	}
-
-	tok, err := s.grant(answer)
-	if err != nil {
+	if answer.Token != "" {
 		// The token is never handed out, yet GitHub would honour it for an
 		// hour: end it now. If that fails the caller still gets the refusal
 		// and nothing holds the token, so the error changes nothing.
 		revokeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), revokeTimeout)
 		defer cancel()
-		_ = a.revoke(revokeCtx, answer.Token)
-		return Token{}, fmt.Errorf("%s: %w", s.op, err)
+		_ = a.revoke(revokeCtx, answer.Token, installationID, true)
 	}
-	a.storeToken(tok)
-	return tok, nil
+	return Token{}, err
+}
+
+// requestToken asks GitHub for a token narrowed to s. Its answer may hold a
+// token beside an error, when another field did not decode: GitHub granted
+// that token, so the caller revokes it.
+func (a *App) requestToken(ctx context.Context, installationID int64, s scope) (tokenAnswer, error) {
+	appJWT, err := a.appJWT(ctx)
+	if err != nil {
+		return tokenAnswer{}, fmt.Errorf("%s: %w", s.op, err)
+	}
+	body, err := json.Marshal(struct {
+		Permissions   map[string]string `json:"permissions"`
+		Repositories  []string          `json:"repositories,omitempty"`
+		RepositoryIDs []int64           `json:"repository_ids,omitempty"`
+	}{s.permissions, s.repositories, s.repositoryIDs})
+	if err != nil {
+		return tokenAnswer{}, fmt.Errorf("%s: encoding the request: %w", s.op, err)
+	}
+
+	var answer tokenAnswer
+	path := "/app/installations/" + strconv.FormatInt(installationID, 10) + "/access_tokens"
+	if err := a.call(ctx, s.op, http.MethodPost, path, appJWT, body, http.StatusCreated, &answer); err != nil {
+		return answer, err
+	}
+	if answer.Token == "" {
+		return tokenAnswer{}, fmt.Errorf("%w: %s: the answer has no token", ErrUnexpectedResponse, s.op)
+	}
+	return answer, nil
+}
+
+// exchanged reports how a token exchange ended to TokenExchanged, with
+// what GitHub granted when its answer holds a token.
+func (a *App) exchanged(ctx context.Context, s scope, answer tokenAnswer, err error) {
+	if a.trace.TokenExchanged == nil {
+		return
+	}
+	e := TokenExchange{Scope: s.info(), Err: err}
+	if answer.Token != "" {
+		e.HashedToken = hashToken(answer.Token)
+		e.Permissions = maps.Clone(answer.Permissions)
+		e.RepositorySelection = truncate(answer.RepositorySelection)
+		for _, r := range answer.Repositories {
+			e.Repositories = append(e.Repositories, r.Name)
+			e.RepositoryIDs = append(e.RepositoryIDs, r.ID)
+		}
+		// Zero when GitHub sent no valid expiry, which err then says.
+		e.ExpiresAt, _ = time.Parse(time.RFC3339, answer.ExpiresAt)
+	}
+	a.trace.TokenExchanged(ctx, e)
 }
 
 // grant turns GitHub's answer into a Token, refusing a grant wider than s.
@@ -366,27 +492,34 @@ func (s scope) grant(answer tokenAnswer) (Token, error) {
 	for _, r := range answer.Repositories {
 		repositories = append(repositories, r.Name)
 	}
-	if s.repositories != nil {
+	if s.byRepository() {
 		if answer.RepositorySelection != "selected" {
 			return Token{}, fmt.Errorf("%w: repository selection %s, for %d requested repositories",
-				ErrWiderGrant, quote(answer.RepositorySelection), len(s.repositories))
+				ErrWiderGrant, quote(answer.RepositorySelection), len(s.repositories)+len(s.repositoryIDs))
 		}
-		if len(repositories) == 0 {
+		if len(answer.Repositories) == 0 {
 			return Token{}, fmt.Errorf("%w: the answer lists no repositories, so the grant cannot be checked", ErrUnexpectedResponse)
 		}
-		for _, name := range repositories {
-			if !s.allowed[strings.ToLower(name)] {
-				return Token{}, fmt.Errorf("%w: repository %s was not requested", ErrWiderGrant, quote(name))
+		for _, r := range answer.Repositories {
+			// A request by ID is checked by ID: GitHub may list a
+			// repository under a name it took since the caller looked it
+			// up. An answer missing the ID lists 0, which no request holds.
+			if s.repositoryIDs != nil && !s.allowedIDs[r.ID] {
+				return Token{}, fmt.Errorf("%w: repository %s (ID %d) was not requested", ErrWiderGrant, quote(r.Name), r.ID)
+			}
+			if s.repositories != nil && !s.allowed[strings.ToLower(r.Name)] {
+				return Token{}, fmt.Errorf("%w: repository %s was not requested", ErrWiderGrant, quote(r.Name))
 			}
 		}
 	}
 
 	return Token{
-		Value:        answer.Token,
-		ExpiresAt:    expiresAt,
-		Permissions:  answer.Permissions,
-		Repositories: repositories,
-		key:          s.key,
+		Value:          answer.Token,
+		ExpiresAt:      expiresAt,
+		Permissions:    answer.Permissions,
+		Repositories:   repositories,
+		key:            s.key,
+		installationID: s.installationID,
 	}, nil
 }
 

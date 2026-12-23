@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -40,12 +41,16 @@ func fakeGitHub() (pemBytes []byte, apiURL string) {
 	})
 	mux.HandleFunc("POST /app/installations/42/access_tokens", func(w http.ResponseWriter, _ *http.Request) {
 		answer(w, http.StatusCreated, map[string]any{
-			"token":                "ghs_example",
-			"expires_at":           time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+			"token": "ghs_example",
+			// Fixed, so ExampleAuditTrace logs the same line on each run.
+			"expires_at":           "2099-01-01T00:00:00Z",
 			"permissions":          map[string]string{"contents": "read", "metadata": "read"},
 			"repository_selection": "selected",
-			"repositories":         []map[string]string{{"name": "go-ghkit"}},
+			"repositories":         []map[string]any{{"id": 123456789, "name": "go-ghkit"}},
 		})
+	})
+	mux.HandleFunc("DELETE /installation/token", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("GET /repos/depthmark/go-ghkit", func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer ghs_example" {
@@ -204,6 +209,49 @@ func ExampleWithTrace() {
 	// App JWT: hit <nil>
 	// App JWT: hit <nil>
 	// token: 42 map[contents:read] miss <nil>
+}
+
+// dropTime removes the time from each log line, so an example's output is
+// the same on each run.
+func dropTime(groups []string, a slog.Attr) slog.Attr {
+	if a.Key == slog.TimeKey && len(groups) == 0 {
+		return slog.Attr{}
+	}
+	return a
+}
+
+func ExampleAuditTrace() {
+	pemBytes, apiURL := fakeGitHub() // the App's private key, and the GitHub API
+	ctx := context.Background()
+
+	signer, err := ghkit.NewPEMSigner(pemBytes)
+	if err != nil {
+		log.Fatal(err)
+	}
+	// One line per token created, refused, revoked or failed, naming the
+	// token by the hashed_token GitHub's audit log records, never by its
+	// value. Set the Trace's other fields for your spans.
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{ReplaceAttr: dropTime}))
+	app, err := ghkit.New(ghkit.AppID(12345), signer, ghkit.WithBaseURL(apiURL), ghkit.WithTrace(ghkit.AuditTrace(logger)))
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	// Ask by ID: a repository keeps its ID when renamed or transferred.
+	tok, err := app.InstallationToken(ctx, 42, ghkit.TokenRequest{
+		Permissions:   map[string]string{"contents": "read"},
+		RepositoryIDs: []int64{123456789},
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	// End the token once the job is done, rather than an hour later.
+	if err := app.Revoke(ctx, tok); err != nil {
+		log.Fatal(err)
+	}
+	// Output:
+	// {"level":"INFO","msg":"installation token created","installation_id":42,"hashed_token":"UMaRjVoedd29MJgtcZ6b6jIFPLlG7OzD84ZhFi+79Cc=","permissions":{"contents":"read"},"repository_ids":[123456789],"granted_permissions":{"contents":"read","metadata":"read"},"repository_selection":"selected","granted_repositories":["go-ghkit"],"granted_repository_ids":[123456789],"expires_at":"2099-01-01T00:00:00Z"}
+	// {"level":"INFO","msg":"installation token revoked","installation_id":42,"hashed_token":"UMaRjVoedd29MJgtcZ6b6jIFPLlG7OzD84ZhFi+79Cc=","reason":"requested"}
 }
 
 // ExampleApp_Git has no output to check: it needs github.com, so go test

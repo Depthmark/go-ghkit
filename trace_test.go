@@ -31,6 +31,9 @@ type traceRecorder struct {
 	tokenErrs    []error  // guarded by mu
 	revokeStarts int      // guarded by mu
 	revokeErrs   []error  // guarded by mu
+
+	exchanges   []TokenExchange   // guarded by mu
+	revocations []TokenRevocation // guarded by mu
 }
 
 func (r *traceRecorder) trace() *Trace {
@@ -82,6 +85,18 @@ func (r *traceRecorder) trace() *Trace {
 			r.revokeErrs = append(r.revokeErrs, err)
 			r.mu.Unlock()
 			r.print(ctx, err)
+		},
+		TokenExchanged: func(ctx context.Context, e TokenExchange) {
+			r.mu.Lock()
+			r.exchanges = append(r.exchanges, e)
+			r.mu.Unlock()
+			r.print(ctx, e)
+		},
+		TokenRevoked: func(ctx context.Context, rev TokenRevocation) {
+			r.mu.Lock()
+			r.revocations = append(r.revocations, rev)
+			r.mu.Unlock()
+			r.print(ctx, rev)
 		},
 	}
 }
@@ -272,8 +287,9 @@ func TestTrace_HookArgumentsHoldNoSecret(t *testing.T) {
 
 	rec.mu.Lock()
 	defer rec.mu.Unlock()
-	if len(rec.printed) == 0 || len(rec.tokens) == 0 || rec.revokeStarts == 0 {
-		t.Fatalf("the hooks recorded %d arguments, %d tokens and %d revocations; want some of each", len(rec.printed), len(rec.tokens), rec.revokeStarts)
+	if len(rec.printed) == 0 || len(rec.tokens) == 0 || rec.revokeStarts == 0 || len(rec.exchanges) == 0 || len(rec.revocations) == 0 {
+		t.Fatalf("the hooks recorded %d arguments, %d tokens, %d revocations, %d exchanges and %d TokenRevoked; want some of each",
+			len(rec.printed), len(rec.tokens), rec.revokeStarts, len(rec.exchanges), len(rec.revocations))
 	}
 	for _, text := range rec.printed {
 		for _, probe := range []string{"eyJ", "ghs_", "PRIVATE KEY", "-----BEGIN"} {
@@ -376,6 +392,9 @@ func TestTrace_ConcurrentTokenRequestsShareOneExchange(t *testing.T) {
 		}
 		if len(endpoint.spans) != 1 || endpoint.spans[0] != "token span" {
 			t.Fatalf("GitHub's token request ran on spans %v, want the one TokenStart set", endpoint.spans)
+		}
+		if len(rec.exchanges) != 1 || rec.exchanges[0].Err != nil {
+			t.Fatalf("TokenExchanged got %v, want one exchange with no error", rec.exchanges)
 		}
 	})
 }
@@ -508,5 +527,237 @@ func TestTrace_TransportReportsTokensOnTheRequestsContext(t *testing.T) {
 	}
 	if want := []string{"start first", "done first miss", "start second", "done second hit"}; !slices.Equal(seen, want) {
 		t.Fatalf("events %v, want %v", seen, want)
+	}
+}
+
+func TestTrace_TokenExchangedReportsTheGrant(t *testing.T) {
+	signerErr := errors.New("vault unreachable")
+	byID := TokenRequest{Permissions: map[string]string{"checks": "write"}, RepositoryIDs: []int64{9, 7, 9}}
+	tests := []struct {
+		name   string
+		req    TokenRequest
+		setup  func(*fakeGitHub)
+		signer Signer
+		want   TokenExchange // Err is checked by wantErr
+		// wantErr says whether the error is the one expected.
+		wantErr func(error) bool
+	}{
+		{
+			name: "created, by name",
+			req:  checksWrite(),
+			want: TokenExchange{
+				Scope:               TokenScope{InstallationID: 42, Permissions: map[string]string{"checks": "write"}, Repositories: []string{"go-ghkit"}},
+				HashedToken:         hashToken("ghs_fake1"),
+				Permissions:         map[string]string{"checks": "write", "metadata": "read"},
+				RepositorySelection: "selected",
+				Repositories:        []string{"go-ghkit"},
+				RepositoryIDs:       []int64{0},
+				ExpiresAt:           testNow.Add(time.Hour),
+			},
+			wantErr: func(err error) bool { return err == nil },
+		},
+		{
+			name: "created, by ID",
+			req:  byID,
+			want: TokenExchange{
+				Scope:               TokenScope{InstallationID: 42, Permissions: map[string]string{"checks": "write"}, RepositoryIDs: []int64{7, 9}},
+				HashedToken:         hashToken("ghs_fake1"),
+				Permissions:         map[string]string{"checks": "write", "metadata": "read"},
+				RepositorySelection: "selected",
+				Repositories:        []string{"repo7", "repo9"},
+				RepositoryIDs:       []int64{7, 9},
+				ExpiresAt:           testNow.Add(time.Hour),
+			},
+			wantErr: func(err error) bool { return err == nil },
+		},
+		{
+			name:    "GitHub refuses",
+			req:     byID,
+			setup:   func(gh *fakeGitHub) { gh.tokenStatus = http.StatusUnprocessableEntity },
+			want:    TokenExchange{Scope: TokenScope{InstallationID: 42, Permissions: map[string]string{"checks": "write"}, RepositoryIDs: []int64{7, 9}}},
+			wantErr: func(err error) bool { var apiErr *APIError; return errors.As(err, &apiErr) && apiErr.StatusCode == 422 },
+		},
+		{
+			name:    "the key cannot sign",
+			req:     checksWrite(),
+			signer:  &countingSigner{err: signerErr},
+			want:    TokenExchange{Scope: TokenScope{InstallationID: 42, Permissions: map[string]string{"checks": "write"}, Repositories: []string{"go-ghkit"}}},
+			wantErr: func(err error) bool { return errors.Is(err, ErrSign) && errors.Is(err, signerErr) },
+		},
+		{
+			name: "an answer without a token",
+			req:  checksWrite(),
+			setup: func(gh *fakeGitHub) {
+				gh.grant = func(tokenBody) grantJSON {
+					return grantJSON{Token: "-", Permissions: map[string]string{"checks": "write"}}
+				}
+			},
+			want:    TokenExchange{Scope: TokenScope{InstallationID: 42, Permissions: map[string]string{"checks": "write"}, Repositories: []string{"go-ghkit"}}},
+			wantErr: func(err error) bool { return errors.Is(err, ErrUnexpectedResponse) },
+		},
+		{
+			name: "a wider grant, refused",
+			req:  byID,
+			setup: func(gh *fakeGitHub) {
+				gh.grant = func(tokenBody) grantJSON {
+					return grantJSON{Permissions: map[string]string{"checks": "write"}, RepositorySelection: "selected", Repositories: []repoJSON{{ID: 7, Name: "repo7"}, {ID: 8, Name: "repo8"}}}
+				}
+			},
+			want: TokenExchange{
+				Scope:               TokenScope{InstallationID: 42, Permissions: map[string]string{"checks": "write"}, RepositoryIDs: []int64{7, 9}},
+				HashedToken:         hashToken("ghs_fake1"),
+				Permissions:         map[string]string{"checks": "write"},
+				RepositorySelection: "selected",
+				Repositories:        []string{"repo7", "repo8"},
+				RepositoryIDs:       []int64{7, 8},
+				ExpiresAt:           testNow.Add(time.Hour),
+			},
+			wantErr: func(err error) bool { return errors.Is(err, ErrWiderGrant) },
+		},
+		{
+			name: "an expiry that is not RFC 3339, refused",
+			req:  readContents(),
+			setup: func(gh *fakeGitHub) {
+				gh.grant = func(tokenBody) grantJSON {
+					return grantJSON{ExpiresAt: "tomorrow", Permissions: map[string]string{"contents": "read"}, RepositorySelection: "all"}
+				}
+			},
+			want: TokenExchange{
+				Scope:               TokenScope{InstallationID: 42, Permissions: map[string]string{"contents": "read"}},
+				HashedToken:         hashToken("ghs_fake1"),
+				Permissions:         map[string]string{"contents": "read"},
+				RepositorySelection: "all",
+			},
+			wantErr: func(err error) bool { return errors.Is(err, ErrUnexpectedResponse) },
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gh := newFakeGitHub(t)
+			if tt.setup != nil {
+				tt.setup(gh)
+			}
+			signer := tt.signer
+			if signer == nil {
+				signer = testSigner(t)
+			}
+			rec := &traceRecorder{}
+			app, _ := newTestApp(t, gh.URL, signer, WithTrace(rec.trace()))
+			_, err := app.InstallationToken(context.Background(), 42, tt.req)
+			// A second call is served from the cache, or exchanges again
+			// after a failure: either way, it reports its own exchange only.
+			_, _ = app.InstallationToken(context.Background(), 42, tt.req)
+
+			rec.mu.Lock()
+			defer rec.mu.Unlock()
+			wantExchanges := int(gh.tokenRequests.Load())
+			if tt.signer != nil {
+				wantExchanges = 2 // nothing reaches GitHub, but each call tried
+			}
+			if len(rec.exchanges) != wantExchanges {
+				t.Fatalf("TokenExchanged ran %d times, want %d", len(rec.exchanges), wantExchanges)
+			}
+			got := rec.exchanges[0]
+			if !tt.wantErr(got.Err) || got.Err != err {
+				t.Fatalf("TokenExchanged got error %v, the caller %v", got.Err, err)
+			}
+			if !sameExchange(got, tt.want) {
+				t.Fatalf("TokenExchanged got\n%+v\nwant\n%+v", got, tt.want)
+			}
+		})
+	}
+}
+
+// sameExchange compares two TokenExchanges, but for Err.
+func sameExchange(got, want TokenExchange) bool {
+	return got.Scope.InstallationID == want.Scope.InstallationID &&
+		maps.Equal(got.Scope.Permissions, want.Scope.Permissions) &&
+		slices.Equal(got.Scope.Repositories, want.Scope.Repositories) &&
+		slices.Equal(got.Scope.RepositoryIDs, want.Scope.RepositoryIDs) &&
+		got.HashedToken == want.HashedToken &&
+		maps.Equal(got.Permissions, want.Permissions) &&
+		got.RepositorySelection == want.RepositorySelection &&
+		slices.Equal(got.Repositories, want.Repositories) &&
+		slices.Equal(got.RepositoryIDs, want.RepositoryIDs) &&
+		got.ExpiresAt.Equal(want.ExpiresAt)
+}
+
+func TestTrace_TokenRevokedNamesTheToken(t *testing.T) {
+	t.Run("a call to Revoke", func(t *testing.T) {
+		for _, tt := range []struct {
+			status  int
+			wantErr bool
+		}{{status: 0}, {status: http.StatusUnauthorized}, {status: http.StatusInternalServerError, wantErr: true}} {
+			t.Run(strconv.Itoa(tt.status), func(t *testing.T) {
+				gh := newFakeGitHub(t)
+				gh.revokeStatus = tt.status
+				rec := &traceRecorder{}
+				app, _ := newTestApp(t, gh.URL, testSigner(t), WithTrace(rec.trace()))
+				tok, err := app.InstallationToken(context.Background(), 42, readContents())
+				if err != nil {
+					t.Fatalf("InstallationToken: %v", err)
+				}
+				err = app.Revoke(context.Background(), tok)
+
+				rec.mu.Lock()
+				defer rec.mu.Unlock()
+				want := TokenRevocation{InstallationID: 42, HashedToken: hashToken("ghs_fake1"), Err: err}
+				if len(rec.revocations) != 1 || rec.revocations[0] != want || (err != nil) != tt.wantErr {
+					t.Fatalf("TokenRevoked got %+v, want [%+v]", rec.revocations, want)
+				}
+			})
+		}
+	})
+
+	t.Run("a token the App did not return", func(t *testing.T) {
+		gh := newFakeGitHub(t)
+		rec := &traceRecorder{}
+		app, _ := newTestApp(t, gh.URL, testSigner(t), WithTrace(rec.trace()))
+		if err := app.Revoke(context.Background(), Token{Value: "ghs_elsewhere"}); err != nil {
+			t.Fatalf("Revoke: %v", err)
+		}
+		rec.mu.Lock()
+		defer rec.mu.Unlock()
+		want := TokenRevocation{HashedToken: hashToken("ghs_elsewhere")}
+		if len(rec.revocations) != 1 || rec.revocations[0] != want {
+			t.Fatalf("TokenRevoked got %+v, want [%+v]", rec.revocations, want)
+		}
+	})
+
+	t.Run("a token the App refused", func(t *testing.T) {
+		gh := newFakeGitHub(t)
+		gh.grant = func(tokenBody) grantJSON {
+			return grantJSON{Permissions: map[string]string{"contents": "write"}, RepositorySelection: "all"}
+		}
+		rec := &traceRecorder{}
+		var order []string // the hooks run on the exchange's goroutine, one at a time
+		trace := rec.trace()
+		exchanged, revoked := trace.TokenExchanged, trace.TokenRevoked
+		trace.TokenExchanged = func(ctx context.Context, e TokenExchange) { order = append(order, "exchanged"); exchanged(ctx, e) }
+		trace.TokenRevoked = func(ctx context.Context, r TokenRevocation) { order = append(order, "revoked"); revoked(ctx, r) }
+		app, _ := newTestApp(t, gh.URL, testSigner(t), WithTrace(trace))
+		if _, err := app.InstallationToken(context.Background(), 42, readContents()); !errors.Is(err, ErrWiderGrant) {
+			t.Fatalf("error = %v, want ErrWiderGrant", err)
+		}
+		rec.mu.Lock()
+		defer rec.mu.Unlock()
+		want := TokenRevocation{InstallationID: 42, HashedToken: hashToken("ghs_fake1"), Refused: true}
+		if len(rec.revocations) != 1 || rec.revocations[0] != want {
+			t.Fatalf("TokenRevoked got %+v, want [%+v]", rec.revocations, want)
+		}
+		// The refusal is reported before the revocation, so an audit reads
+		// in the order it happened.
+		if len(rec.exchanges) != 1 || !errors.Is(rec.exchanges[0].Err, ErrWiderGrant) || !slices.Equal(order, []string{"exchanged", "revoked"}) {
+			t.Fatalf("TokenExchanged got %+v, in the order %v; want one ErrWiderGrant, then the revocation", rec.exchanges, order)
+		}
+	})
+}
+
+func TestHashToken_IsGitHubsHashedToken(t *testing.T) {
+	// echo -n ghs_example | openssl dgst -sha256 -binary | base64, the
+	// command GitHub documents for searching its audit log.
+	const want = "UMaRjVoedd29MJgtcZ6b6jIFPLlG7OzD84ZhFi+79Cc="
+	if got := hashToken("ghs_example"); got != want {
+		t.Fatalf("hashToken(ghs_example) = %q, want %q", got, want)
 	}
 }

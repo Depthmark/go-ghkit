@@ -1,6 +1,11 @@
 package ghkit
 
-import "context"
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"time"
+)
 
 // CacheResult says how a request for the App JWT or an installation token
 // was served.
@@ -25,8 +30,67 @@ type TokenScope struct {
 	// Permissions is a copy of the permissions asked for.
 	Permissions map[string]string
 	// Repositories names the repositories asked for, sorted and without
-	// duplicates; nil asks for every repository the installation reaches.
+	// duplicates. Nil, with RepositoryIDs nil too, asks for every
+	// repository the installation reaches.
 	Repositories []string
+	// RepositoryIDs gives the IDs of the repositories asked for, sorted and
+	// without duplicates; nil unless the request asked by ID.
+	RepositoryIDs []int64
+}
+
+// TokenExchange is how one installation token exchange ended: what was
+// asked, what GitHub granted, and the error. It carries no token:
+// HashedToken names it instead.
+type TokenExchange struct {
+	// Scope is what was asked.
+	Scope TokenScope
+	// HashedToken is the SHA-256 of the token GitHub returned, in standard
+	// base64: the value GitHub's audit log records as hashed_token for the
+	// events the token performs. It is empty when GitHub returned no
+	// token.
+	HashedToken string
+	// Permissions is a copy of what GitHub granted; nil when GitHub
+	// returned no token.
+	Permissions map[string]string
+	// RepositorySelection is GitHub's "all" or "selected".
+	RepositorySelection string
+	// Repositories names the repositories GitHub listed for the token, and
+	// RepositoryIDs gives their IDs in the same order; both are nil when
+	// GitHub listed none.
+	Repositories  []string
+	RepositoryIDs []int64
+	// ExpiresAt is when GitHub said the token expires; zero when GitHub
+	// returned no token or no valid expiry.
+	ExpiresAt time.Time
+	// Err is nil when the App created the token, and otherwise the error
+	// the caller gets. With a HashedToken, the App refused the token GitHub
+	// returned, such as with ErrWiderGrant, and revoked it.
+	Err error
+}
+
+// TokenRevocation is how one revocation of an installation token ended.
+// It carries no token: HashedToken names it instead.
+type TokenRevocation struct {
+	// InstallationID is the token's installation; 0 for a Token the App
+	// did not return, such as one a caller built.
+	InstallationID int64
+	// HashedToken is the token's SHA-256 in standard base64, as in
+	// TokenExchange.
+	HashedToken string
+	// Refused is true when the App revoked a token it refused, and false
+	// for a call to Revoke.
+	Refused bool
+	// Err is nil when GitHub ended the token or no longer accepted it,
+	// and otherwise the error.
+	Err error
+}
+
+// hashToken returns the SHA-256 of a token in standard base64, as GitHub's
+// audit log records it under hashed_token, so a service's record of the
+// token joins the requests GitHub logged for it.
+func hashToken(value string) string {
+	sum := sha256.Sum256([]byte(value))
+	return base64.StdEncoding.EncodeToString(sum[:])
 }
 
 // Trace receives an App's events, so a service builds its own spans and
@@ -44,7 +108,10 @@ type TokenScope struct {
 // exchange runs the same way on the context TokenStart returned, so its App
 // JWT, its request to GitHub and the revocation of a token granted too
 // widely nest under the token's span. A request that InstallationToken
-// refuses before anything is sent reports nothing. A git command's token
+// refuses before anything is sent reports nothing. TokenExchanged and
+// TokenRevoked report what each exchange and revocation did to a token,
+// named by its SHA-256, for an audit trail; AuditTrace logs them. A git
+// command's token
 // request runs on the context GitStart returned, and its regions report
 // there once git exited, each with its own start and duration.
 type Trace struct {
@@ -73,6 +140,15 @@ type Trace struct {
 	// RevokeDone runs after GitHub answered, with the context RevokeStart
 	// returned and the error; a token GitHub no longer accepts is no error.
 	RevokeDone func(ctx context.Context, err error)
+	// TokenExchanged runs once when a token exchange ended, however many
+	// callers waited on it, with the context TokenStart returned to the
+	// caller that started it, and before the TokenDone of each caller
+	// still waiting: the token created, the token refused, or the error. A
+	// token served from the cache reports none.
+	TokenExchanged func(ctx context.Context, e TokenExchange)
+	// TokenRevoked runs after GitHub answered a revocation, with the
+	// context RevokeStart returned and before RevokeDone.
+	TokenRevoked func(ctx context.Context, r TokenRevocation)
 	// GitStart runs before Git runs a command, with what it runs. The
 	// command's token request and the command run on the context it
 	// returns.
@@ -87,7 +163,12 @@ type Trace struct {
 }
 
 // WithTrace reports the App's events to t. New copies t, so changing it
-// afterwards changes nothing.
+// afterwards changes nothing. Give it once: New refuses a second WithTrace
+// with ErrInvalidConfig, since one Trace would silently replace the other
+// and drop its events, such as AuditTrace's lines.
 func WithTrace(t *Trace) Option {
-	return func(s *settings) { s.trace = t }
+	return func(s *settings) {
+		s.trace = t
+		s.traces++
+	}
 }
