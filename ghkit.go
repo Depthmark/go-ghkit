@@ -89,6 +89,15 @@ type App struct {
 	gitTraceSeen func(events []byte)
 }
 
+// String names the App and its API, for logs and errors. It holds neither
+// the cached App JWT nor a cached token.
+func (a *App) String() string {
+	return fmt.Sprintf("GitHub App %s at %s", a.iss, a.baseURL)
+}
+
+// GoString is String, so %#v does not print a cached credential either.
+func (a *App) GoString() string { return a.String() }
+
 // Option changes a setting of New.
 type Option func(*settings)
 

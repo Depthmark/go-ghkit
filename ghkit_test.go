@@ -1,8 +1,11 @@
 package ghkit
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -126,6 +129,39 @@ func TestNew_CallersClientIsCopied(t *testing.T) {
 	}
 	if n := sent.Load(); n != 1 {
 		t.Errorf("the caller's Transport sent %d requests, want 1", n)
+	}
+}
+
+func TestApp_PrintingHidesTheCachedCredentials(t *testing.T) {
+	gh := newFakeGitHub(t)
+	app, _ := newTestApp(t, gh.URL, testSigner(t))
+	tok, err := app.InstallationToken(context.Background(), 42, readContents())
+	if err != nil {
+		t.Fatalf("InstallationToken: %v", err)
+	}
+	jwt, ok := app.cachedJWT()
+	if !ok || len(app.tokens) != 1 {
+		t.Fatalf("cached JWT = %t, cached tokens = %d, want both cached", ok, len(app.tokens))
+	}
+
+	var text, jsonLog bytes.Buffer
+	slog.New(slog.NewTextHandler(&text, nil)).Info("started", "app", app)
+	slog.New(slog.NewJSONHandler(&jsonLog, nil)).Info("started", "app", app)
+	outputs := map[string]string{
+		"slog text": text.String(),
+		"slog JSON": jsonLog.String(),
+	}
+	want := "GitHub App 12345 at " + gh.URL
+	for _, verb := range []string{"%v", "%+v", "%#v", "%s"} {
+		outputs[verb] = fmt.Sprintf(verb, app)
+		if outputs[verb] != want {
+			t.Errorf("Sprintf(%q) = %q, want %q", verb, outputs[verb], want)
+		}
+	}
+	for name, out := range outputs {
+		if strings.Contains(out, jwt) || strings.Contains(out, tok.Value) {
+			t.Errorf("%s prints a cached credential: %s", name, out)
+		}
 	}
 }
 
