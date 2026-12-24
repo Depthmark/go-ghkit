@@ -108,7 +108,9 @@ func WithBaseURL(baseURL string) Option {
 }
 
 // WithHTTPClient sets the client every call to GitHub goes through. Give it
-// a Timeout: the App bounds each token exchange, but not each lookup.
+// a Timeout: the App bounds each token exchange, but not each lookup. The
+// App uses a copy that follows no redirect, whatever c's CheckRedirect says,
+// so no credential leaves the base URL's host: a 3xx is an *APIError.
 func WithHTTPClient(c *http.Client) Option {
 	return func(s *settings) { s.httpClient = c }
 }
@@ -148,21 +150,20 @@ func New(issuer Issuer, signer Signer, opts ...Option) (*App, error) {
 	if err != nil {
 		return nil, err
 	}
-	httpClient := s.httpClient
-	if httpClient == nil {
-		httpClient = &http.Client{
-			Timeout: defaultHTTPTimeout,
-			// A redirect would carry the App JWT or a token to a host the
-			// caller never configured: answer with the 3xx instead.
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		}
+	httpClient := http.Client{Timeout: defaultHTTPTimeout}
+	if s.httpClient != nil {
+		// A copy: the caller's client keeps its own redirect policy.
+		httpClient = *s.httpClient
 	}
+	// A redirect would carry the App JWT or a token to a host the caller
+	// never configured: answer with the 3xx instead.
+	httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
 	app := &App{
 		iss:         issuer.iss,
 		signer:      signer,
 		baseURL:     baseURL,
-		httpClient:  httpClient,
+		httpClient:  &httpClient,
 		jwtLifetime: s.jwtLifetime,
 		now:         time.Now,
 		tokens:      make(map[string]cachedToken),
