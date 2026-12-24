@@ -1,8 +1,11 @@
 package ghkit
 
 import (
+	"context"
 	"errors"
+	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -96,6 +99,33 @@ func TestNew_DefaultClientHasATimeout(t *testing.T) {
 	}
 	if app.httpClient.Timeout != defaultHTTPTimeout {
 		t.Fatalf("default client timeout = %s, want %s", app.httpClient.Timeout, defaultHTTPTimeout)
+	}
+}
+
+func TestNew_CallersClientIsCopied(t *testing.T) {
+	gh := newFakeGitHub(t)
+	var sent atomic.Int32
+	client := &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			sent.Add(1)
+			return http.DefaultTransport.RoundTrip(r)
+		}),
+	}
+	before := *client
+	app, _ := newTestApp(t, gh.URL, testSigner(t), WithHTTPClient(client))
+
+	if client.CheckRedirect != nil || client.Timeout != before.Timeout || client.Jar != before.Jar {
+		t.Errorf("New changed the caller's client to %+v, want %+v", *client, before)
+	}
+	if app.httpClient.Timeout != client.Timeout {
+		t.Errorf("the App's timeout = %s, want the caller's %s", app.httpClient.Timeout, client.Timeout)
+	}
+	if _, err := app.InstallationToken(context.Background(), 42, readContents()); err != nil {
+		t.Fatalf("InstallationToken: %v", err)
+	}
+	if n := sent.Load(); n != 1 {
+		t.Errorf("the caller's Transport sent %d requests, want 1", n)
 	}
 }
 
