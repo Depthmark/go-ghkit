@@ -70,10 +70,16 @@ type TokenRequest struct {
 }
 
 // Token is an installation token and what GitHub granted it. Printing or
-// logging a Token shows everything but Value.
+// logging a Token shows everything but Value, and so does its JSON, which
+// therefore does not decode back to a usable Token.
+//
+// A struct that holds a Token in an unexported field needs a String and a
+// GoString of its own: fmt calls no method on such a field, so printing the
+// struct prints Value.
 type Token struct {
-	// Value is the token, sent as "Authorization: Bearer <Value>".
-	Value string
+	// Value is the token, sent as "Authorization: Bearer <Value>". JSON
+	// leaves it out.
+	Value string `json:"-"`
 	// ExpiresAt is when GitHub said the token expires.
 	ExpiresAt time.Time
 	// Permissions is what GitHub granted: the request, which GitHub may

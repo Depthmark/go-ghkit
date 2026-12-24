@@ -3,6 +3,7 @@ package ghkit
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -623,6 +624,44 @@ func TestToken_PrintingHidesTheValue(t *testing.T) {
 		if !strings.Contains(out, "contents") {
 			t.Errorf("%s hides the permissions too: %s", name, out)
 		}
+	}
+}
+
+func TestToken_JSONHidesTheValue(t *testing.T) {
+	tok := Token{
+		Value:       "ghs_secret",
+		ExpiresAt:   testNow,
+		Permissions: map[string]string{"contents": "read"},
+	}
+	tests := []struct {
+		name string
+		v    any
+	}{
+		{name: "Token", v: tok},
+		{name: "*Token", v: &tok},
+		{name: "struct that holds a Token", v: struct{ Token Token }{tok}},
+		{name: "struct that holds a *Token", v: struct{ Token *Token }{&tok}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			encoded, err := json.Marshal(tt.v)
+			if err != nil {
+				t.Fatalf("Marshal: %v", err)
+			}
+			var logged bytes.Buffer
+			slog.New(slog.NewJSONHandler(&logged, nil)).Info("token issued", "v", tt.v)
+
+			for name, out := range map[string]string{"json.Marshal": string(encoded), "slog": logged.String()} {
+				if strings.Contains(out, tok.Value) {
+					t.Errorf("%s prints the value: %s", name, out)
+				}
+				for _, want := range []string{testNow.Format(time.RFC3339), `"contents":"read"`} {
+					if !strings.Contains(out, want) {
+						t.Errorf("%s = %s, want it to hold %s", name, out, want)
+					}
+				}
+			}
+		})
 	}
 }
 
