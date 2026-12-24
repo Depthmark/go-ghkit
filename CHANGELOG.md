@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.3.0](https://github.com/Depthmark/go-ghkit/compare/v0.2.3...v0.3.0) (2026-12-24)
+
+
+### ⚠ BREAKING CHANGES
+
+* keep the App JWT and token values out of logs and JSON ([#45](https://github.com/Depthmark/go-ghkit/issues/45))
+
+### Bug Fixes
+
+* follow no redirect with a caller's HTTP client ([#44](https://github.com/Depthmark/go-ghkit/issues/44)) ([1dad112](https://github.com/Depthmark/go-ghkit/commit/1dad11230379dc84413d473a2799112f1d54250c))
+* keep the App JWT and token values out of logs and JSON ([#45](https://github.com/Depthmark/go-ghkit/issues/45)) ([c784cd6](https://github.com/Depthmark/go-ghkit/commit/c784cd63d68e8ed30b882621e10028edc27201c4))
+
 ## [0.2.3](https://github.com/Depthmark/go-ghkit/compare/v0.2.2...v0.2.3) (2026-12-23)
 
 
