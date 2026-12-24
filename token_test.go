@@ -441,25 +441,59 @@ func TestInstallationToken_InvalidRequestsAreRefusedBeforeGitHub(t *testing.T) {
 	}
 }
 
-func TestInstallationToken_RedirectIsNotFollowed(t *testing.T) {
-	var elsewhere atomic.Int32
-	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		elsewhere.Add(1)
-		w.WriteHeader(http.StatusCreated)
-	}))
-	t.Cleanup(other.Close)
-	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, other.URL+r.URL.Path, http.StatusTemporaryRedirect)
-	}))
-	t.Cleanup(redirect.Close)
-	app, _ := newTestApp(t, redirect.URL, testSigner(t))
-
-	_, err := app.InstallationToken(context.Background(), 42, readContents())
-	if apiErr := errorAs[*APIError](t, err); apiErr.StatusCode != http.StatusTemporaryRedirect {
-		t.Fatalf("status = %d, want 307", apiErr.StatusCode)
+func TestApp_FollowsNoRedirect(t *testing.T) {
+	clients := []struct {
+		name   string
+		client *http.Client // nil for the App's default client
+	}{
+		{name: "default client"},
+		{name: "caller's client, no CheckRedirect", client: &http.Client{}},
+		{name: "caller's client, CheckRedirect allows all", client: &http.Client{
+			CheckRedirect: func(*http.Request, []*http.Request) error { return nil },
+		}},
 	}
-	if n := elsewhere.Load(); n != 0 {
-		t.Fatalf("the redirect target received %d requests, want 0", n)
+	calls := []struct {
+		name string
+		call func(context.Context, *App) error
+	}{
+		{name: "token exchange", call: func(ctx context.Context, app *App) error {
+			_, err := app.InstallationToken(ctx, 42, readContents())
+			return err
+		}},
+		{name: "installation lookup", call: func(ctx context.Context, app *App) error {
+			_, err := app.RepoInstallation(ctx, "depthmark", "go-ghkit")
+			return err
+		}},
+		{name: "revocation", call: func(ctx context.Context, app *App) error {
+			return app.Revoke(ctx, Token{Value: "ghs_fake1"})
+		}},
+	}
+	for _, c := range clients {
+		for _, tt := range calls {
+			t.Run(c.name+"/"+tt.name, func(t *testing.T) {
+				var elsewhere atomic.Int32
+				other := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { elsewhere.Add(1) }))
+				t.Cleanup(other.Close)
+				redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					http.Redirect(w, r, other.URL+r.URL.Path, http.StatusTemporaryRedirect)
+				}))
+				t.Cleanup(redirect.Close)
+
+				var opts []Option
+				if c.client != nil {
+					opts = append(opts, WithHTTPClient(c.client))
+				}
+				app, _ := newTestApp(t, redirect.URL, testSigner(t), opts...)
+
+				err := tt.call(context.Background(), app)
+				if apiErr := errorAs[*APIError](t, err); apiErr.StatusCode != http.StatusTemporaryRedirect {
+					t.Errorf("status = %d, want 307", apiErr.StatusCode)
+				}
+				if n := elsewhere.Load(); n != 0 {
+					t.Errorf("the redirect target received %d requests, want 0", n)
+				}
+			})
+		}
 	}
 }
 
