@@ -333,6 +333,82 @@ func TestLimiter_SecondaryPausesDouble(t *testing.T) {
 	})
 }
 
+// Each round sends its requests at once, so an answer after the round's first
+// limit is for a request sent before the pause.
+func TestLimiter_AnswersDuringAPauseKeepTheCount(t *testing.T) {
+	type reply struct {
+		after      time.Duration
+		status     int
+		retryAfter string
+	}
+	limitThenSuccess := []reply{{after: time.Second, status: 429}, {after: 2 * time.Second, status: 200}}
+	limitThenForbidden := []reply{{after: time.Second, status: 429}, {after: 2 * time.Second, status: 403}}
+	oneLimit := []reply{{after: time.Second, status: 429}}
+	tests := []struct {
+		name   string
+		rounds [][]reply
+		want   []time.Duration // each round's end of the pause, from its start
+	}{
+		{
+			name:   "a success during each pause",
+			rounds: [][]reply{limitThenSuccess, limitThenSuccess, limitThenSuccess, limitThenSuccess},
+			want:   []time.Duration{time.Second + time.Minute, time.Second + 2*time.Minute, time.Second + 4*time.Minute, time.Second + 8*time.Minute},
+		},
+		{
+			name:   "a missing permission during each pause",
+			rounds: [][]reply{limitThenForbidden, limitThenForbidden},
+			want:   []time.Duration{time.Second + time.Minute, time.Second + 2*time.Minute},
+		},
+		{
+			name: "a burst of limits",
+			rounds: [][]reply{
+				{{after: 1 * time.Second, status: 429}, {after: 2 * time.Second, status: 429}, {after: 3 * time.Second, status: 429}, {after: 4 * time.Second, status: 429}, {after: 5 * time.Second, status: 429}},
+				oneLimit,
+			},
+			want: []time.Duration{5*time.Second + time.Minute, time.Second + 2*time.Minute},
+		},
+		{
+			name:   "a secondary limit during a shorter Retry-After pause",
+			rounds: [][]reply{{{after: time.Second, status: 429, retryAfter: "10"}, {after: 2 * time.Second, status: 429}}},
+			want:   []time.Duration{2*time.Second + time.Minute},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var round []reply
+				base := &fakeBase{answer: func(_ int, r *http.Request) *http.Response {
+					i, _ := strconv.Atoi(r.Header.Get("X-Test-Name"))
+					time.Sleep(round[i].after)
+					header := http.Header{}
+					if round[i].retryAfter != "" {
+						header.Set("Retry-After", round[i].retryAfter)
+					}
+					return answer(round[i].status, header, "")
+				}}
+				rt := newLimiter(t, 900, 10, nil).Transport(base)
+
+				for n, want := range tt.want {
+					round = tt.rounds[n]
+					start := time.Now()
+					var wg sync.WaitGroup
+					for i := range round {
+						wg.Go(func() {
+							if _, _, err := send(t.Context(), rt, http.MethodGet, strconv.Itoa(i), nil); err != nil {
+								t.Errorf("round %d, request %d: %v", n, i, err)
+							}
+						})
+					}
+					wg.Wait()
+					_, _, err := send(t.Context(), rt, http.MethodGet, "during", nil)
+					assertWaitError(t, err, time.Until(start.Add(want)), ReasonSecondary)
+					time.Sleep(time.Until(start.Add(want)))
+				}
+			})
+		})
+	}
+}
+
 func TestLimiter_OtherAnswersPauseNothing(t *testing.T) {
 	tests := []struct {
 		name   string

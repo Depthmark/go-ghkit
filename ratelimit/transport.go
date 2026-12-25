@@ -201,12 +201,14 @@ func (l *Limiter) pause(now, until time.Time, reason Reason) {
 	var ev events
 	l.mu.Lock()
 	if reason == ReasonSecondary {
-		until = now.Add(min(firstSecondaryPause<<min(l.streak, 5), maxSecondaryPause))
 		// A 403 for a request sent before the pause began is the same
 		// limit, not a new one.
 		if !now.Before(l.pausedUntil) {
 			l.streak++
 		}
+		// The streak is still 0 when the pause running is not a secondary one.
+		doublings := min(max(l.streak-1, 0), 5)
+		until = now.Add(min(firstSecondaryPause<<doublings, maxSecondaryPause))
 	}
 	if !until.After(now) || !until.After(l.pausedUntil) {
 		l.mu.Unlock()
@@ -226,11 +228,14 @@ func (l *Limiter) pause(now, until time.Time, reason Reason) {
 }
 
 // clearStreak records an answer that is no rate limit, so the next
-// secondary limit pauses for 60 seconds again.
+// secondary limit pauses for 60 seconds again. An answer during a pause is
+// for a request sent before it, and says nothing of whether the limit ended.
 func (l *Limiter) clearStreak() {
 	l.mu.Lock()
-	l.streak = 0
-	l.mu.Unlock()
+	defer l.mu.Unlock()
+	if !time.Now().Before(l.pausedUntil) {
+		l.streak = 0
+	}
 }
 
 // closeBody closes the body of a request RoundTrip does not send, as the
