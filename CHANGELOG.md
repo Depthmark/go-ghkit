@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.1](https://github.com/Depthmark/go-ghkit/compare/v0.3.0...v0.3.1) (2026-12-25)
+
+
+### Bug Fixes
+
+* **ratelimit:** double the pause of a repeated secondary limit under load ([#47](https://github.com/Depthmark/go-ghkit/issues/47)) ([08317e9](https://github.com/Depthmark/go-ghkit/commit/08317e9bc72415982187a58c2ab047f8a9a2b697))
+
 ## [0.3.0](https://github.com/Depthmark/go-ghkit/compare/v0.2.3...v0.3.0) (2026-12-24)
 
 
