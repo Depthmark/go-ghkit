@@ -40,7 +40,7 @@ permissions: {}
 jobs:
   go:
     name: Go
-    uses: Depthmark/reusable-workflows/.github/workflows/ci-go.yml@4ad523cc920eaa88846baeaed5181f8d1d689043 # v1.4.1
+    uses: Depthmark/reusable-workflows/.github/workflows/ci-go.yml@9e48100b350978920f74c2bc287ed77691d15da5 # v1.4.2
     permissions:
       contents: read
 
