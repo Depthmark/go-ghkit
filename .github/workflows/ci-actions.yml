@@ -18,7 +18,7 @@ permissions: {}
 
 jobs:
   ci:
-    uses: Depthmark/reusable-workflows/.github/workflows/ci-actions.yml@4ad523cc920eaa88846baeaed5181f8d1d689043 # v1.4.1
+    uses: Depthmark/reusable-workflows/.github/workflows/ci-actions.yml@e984b65aef592c1412f9bb9cd326193863c14786 # v1.4.3
     with:
       poutine-skip-rules: "github_action_from_unverified_creator_used"
     permissions:
