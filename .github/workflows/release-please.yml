@@ -21,7 +21,7 @@ jobs:
       pull-requests: write  # Open and update the release pull request
       id-token: write       # Exchange this workflow's identity for an App token
     steps:
-      - uses: Depthmark/github-sts-action@v0.3.0
+      - uses: Depthmark/github-sts-action@v0.4.1
         id: sts
         with:
           sts-url: https://github-sts.adelisle.com
